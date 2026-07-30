@@ -92,6 +92,32 @@ if (rpm_bootloader_package_file "${work_dir}/disk.img" grub2 x86_64) >/dev/null 
     die "Multiple bootloader RPM versions must fail"
 fi
 
+rpm() {
+    case "${*: -1}" in
+        */shim-x64-*.rpm) printf 'shim = 1\n' ;;
+        */shim-aa64-*.rpm) printf 'shim = 1\n' ;;
+        */systemd-boot-unsigned-*.rpm) printf 'systemd-boot = 1\n' ;;
+        *) printf 'unrelated = 1\n' ;;
+    esac
+}
+touch "${local_repo}/shim-x64-9-1.x86_64.rpm"
+touch "${download_dir}/shim-x64-1-1.x86_64.rpm" \
+    "${download_dir}/shim-aa64-1-1.aarch64.rpm" \
+    "${download_dir}/systemd-boot-unsigned-1-1.x86_64.rpm"
+for package in shim systemd-boot; do
+    selected="$(rpm_bootloader_package_file "${work_dir}/disk.img" "${package}" x86_64)"
+    [[ "${selected}" == "${download_dir}/"*x86_64.rpm ]] ||
+        die "Provider lookup must use this image's downloads and target architecture"
+done
+if (rpm_bootloader_package_file "${work_dir}/disk.img" missing x86_64) >/dev/null 2>&1; then
+    die "Missing bootloader providers must fail"
+fi
+touch "${download_dir}/shim-x64-2-1.x86_64.rpm"
+if (rpm_bootloader_package_file "${work_dir}/disk.img" shim x86_64) >/dev/null 2>&1; then
+    die "Multiple bootloader providers must fail"
+fi
+unset -f rpm
+
 # FastTrack diagnostic queries must resolve the same snapshot as the install.
 fasttrack_repo="${work_dir}/fasttrack-preview.repo"
 fasttrack_root="${work_dir}/fasttrack-root"

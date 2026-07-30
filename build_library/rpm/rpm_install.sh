@@ -79,6 +79,18 @@ rpm_bootloader_package_file() {
     local -a matches=()
     mapfile -t matches < <(find "${download_dir}" -maxdepth 1 -type f \
         -name "${package}-[0-9]*.${arch}.rpm")
+    # Azure Linux 4 renames shim and systemd-boot; resolve their Provides
+    # only within this image's downloads, preserving snapshot isolation.
+    if [[ ${#matches[@]} -eq 0 ]]; then
+        local candidate provides
+        while IFS= read -r candidate; do
+            provides=$(rpm -qp --provides "${candidate}") ||
+                die "Failed to query RPM Provides: ${candidate}"
+            if grep -qE "^${package}([[:space:]]|=|$)" <<< "${provides}"; then
+                matches+=("${candidate}")
+            fi
+        done < <(find "${download_dir}" -maxdepth 1 -type f -name "*.${arch}.rpm")
+    fi
     [[ ${#matches[@]} -eq 1 ]] ||
         die "Expected one ${package} RPM for ${arch} in ${download_dir}, found ${#matches[@]}"
     printf '%s\n' "${matches[0]}"
