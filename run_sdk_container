@@ -195,6 +195,8 @@ if [[ -z ${stat} ]] ; then
         -e EXTRA_KERNEL_CMDLINE="${EXTRA_KERNEL_CMDLINE:-}"
         # Translate the generated host path to its location under the container bind mount.
         -e FASTTRACK_REPO_FILE="${FASTTRACK_REPO_FILE:+/mnt/host/source/src/scripts/__build__/fasttrack-repo/fasttrack-preview.repo}"
+        -e AZL_RELEASEVER="${AZL_RELEASEVER:-}"
+        -e AZL_REPO_CHANNEL="${AZL_REPO_CHANNEL:-}"
         --name="${name}"
         --hostname="${hostname}"
         --entrypoint /bin/bash
