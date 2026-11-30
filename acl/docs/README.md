@@ -19,3 +19,9 @@ Detailed documentation for Azure Container Linux.
 | [Package Reports](package-reports.md)                  | Reporting and removing image packages                                 |
 | [Container Image Preload](containerd-image-preload.md) | Baking OCI images into the containerd store with the Image Customizer |
 | [GitHub Releases](github-releases.md)                  | Preparing and publishing reviewed image-version release notes         |
+
+## Maintainer Guides
+
+| Document                                               | Description                                |
+| ------------------------------------------------------ | ------------------------------------------ |
+| [Merging into release branches](maintainers/README.md) | Qualifying and merging `release/*` changes |
