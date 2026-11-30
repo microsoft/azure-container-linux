@@ -112,15 +112,12 @@ fi
 
 %changelog
 * Tue Nov 17 2026 Sean Dougherty <sdougherty@microsoft.com> - 2.3.7-4
-- Include pod MCS inheritance and newest signed EROFS referrer fixes
+- Preserve pod MCS categories for nonprivileged container SELinux type-only overrides
+- Retain shared category reservations during container creation and sandbox recovery
 
 * Fri Nov 13 2026 Dallas Delaney <dadelan@microsoft.com> - 2.3.7-3
 - Select the newest dm-verity referrer and tolerate malformed optional metadata
 - Include layer signature digests in signed EROFS snapshot keys
-
-* Mon Nov 09 2026 Sean Dougherty <sdougherty@microsoft.com> - 2.3.7-3
-- Preserve pod MCS categories for nonprivileged container SELinux type-only overrides
-- Retain shared category reservations during container creation and sandbox recovery
 
 * Mon Oct 19 2026 Dallas Delaney <dadelan@microsoft.com> - 2.3.7-2
 - Add patch for signed EROFS dm-verity referrer, snapshotter, and CRI support

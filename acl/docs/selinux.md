@@ -280,7 +280,7 @@ only on customized hosts that add it.
 
 #### Container type overrides
 
-ACL's `containerd2-2.3.7-3` package preserves the pod sandbox's allocated MCS
+Starting with `containerd2-2.3.7-4`, ACL preserves the pod sandbox's allocated MCS
 level when a nonprivileged container specifies only `seLinuxOptions.type`.
 The container keeps its requested type and shares its pod's categories, so
 selecting a specialized type does not by itself prevent access to pod-shared
