@@ -160,15 +160,19 @@ pinned/unknown"**, even when the two builds use the same prepare-build ID or
 image `BUILD_ID`. Do not query the live channel after the fact and label its
 current state as the historical build snapshot. An unknown snapshot does not
 by itself block release publication when that uncertainty is disclosed.
-Compare the architecture-specific installed-package manifests/SBOMs from the exact
-Azure producer artifacts (or the RPM databases in the Azure images), recording counts and
+Compare the final architecture-specific os-manifests from the exact Azure
+producer artifacts or their verified exported copies, recording counts and
 any differing package name/version/release after accounting for expected
-architecture-specific packages. Check package origin where the logs support
-it; an installed RPM database alone does not establish which repo supplied
+architecture-specific packages. The final images do not retain an RPM
+database: finalization generates the os-manifest after package cleanup,
+then removes `/var` (including the rpmdb). Do not use a pre-finalization
+rpmdb to claim the shipped package set. Check package origin where the logs
+support it; even an RPM database does not establish which repo supplied
 each RPM. Different build times do not prove different PMC contents, and
-equal image versions do not prove equal package sets. If manifests are
-unavailable, explicitly mark the package comparison as unverified rather
-than claiming parity.
+equal image versions do not prove equal package sets. If final os-manifests
+are unavailable, use exact manifest-generation inputs only after verifying
+the pinned build consumed them (as detailed below); otherwise mark the
+package comparison as unverified rather than claiming parity.
 
 ### Release-to-release package changes
 
