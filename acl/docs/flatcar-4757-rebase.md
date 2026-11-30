@@ -107,6 +107,9 @@ cryptsetup support. The 4757 SDK profile explicitly requests it.
 
 ## How much work is left?
 
+The [conflict map for 4593.2.5 and 4757.2.4](flatcar-stable-rebase-conflicts.md)
+shows which files conflict, what changed on each side, and which decisions are left to the reviewer.
+
 **The code rebase is done. We have not yet shown that the new ACL image boots.**
 We reapplied all **94 ACL commits** to `4757.2.4`. Conflicts affected code
 that both projects had changed: the disk layout, Azure boot settings,
