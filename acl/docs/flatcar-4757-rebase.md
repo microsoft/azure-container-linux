@@ -19,8 +19,8 @@ platform extensions. `4757.2.4` is the version used in the ACL rebase experiment
 **How we checked:** We reviewed all 16 Stable release notes in these ranges:
 `4459.2.0` through `4459.2.4`, `4593.2.0` through `4593.2.5`, and
 `4757.2.0` through `4757.2.4`. We matched the tags to the [4459][branch-4459], [4593][branch-4593],
-and [4757][branch-4757] release branches. The table highlights changes relevant
-to container hosts; it excludes nightly changes and does not list every security update.
+and [4757][branch-4757] release branches. The table covers published Stable releases only.
+It highlights changes relevant to container hosts rather than listing every security update.
 As a check on the Yes/No column, we inspected the published AMD64 containerd
 and Azure platform extensions: both were plain SquashFS in [4459.2.4][old-packages]
 and [4593.2.5][mid-artifacts]. Both had separate data, verity, and signature
