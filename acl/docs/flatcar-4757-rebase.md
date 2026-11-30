@@ -1,33 +1,16 @@
-# Decision brief: which Flatcar release should ACL adopt?
+# Decision brief: which Flatcar Stable release should ACL adopt?
 
-## What is available upstream?
+## Which Stable releases matter for ACL?
 
-As of **30 November 2026**, [Flatcar lists four current release channels][channels].
-The table describes **stock Flatcar**, not what an ACL node gains by rebasing.
-The last column answers the specific integrity question: does Flatcar's release
-builder produce OS-dependent extension images with a dm-verity hash tree and a
-signed root hash? Signing a kernel module inside an extension is not the same thing.
+As of **30 November 2026**, the path from ACL's existing base to the
+[latest upstream Stable release][channels] spans three release lines. This
+table uses the latest patch of each line and describes **stock Flatcar**.
 
-| Current channel and release | What it offers | Signed extension images? |
+| Stable release | What that line brought | Does Flatcar verify the extension image with dm-verity and a signed root hash? |
 | --- | --- | --- |
-| **[Stable 4757.2.4][4757-4]** (24 Nov) | Production channel. The [4757 line][4757] introduced signed OS and OEM extensions, mounted extensions earlier in boot, and moved `/etc` defaults to systemd configuration extensions. The `.2.4` patch changed how settings are passed into the SDK. Ships Linux 6.12.118 and containerd 2.3.5. | **Yes.** First Stable line with this format; no prerelease dependency needed. |
-| **[Beta 4865.1.0][beta]** (24 Nov) | Preview of a newer stack: Linux 6.18.64, systemd 261, containerd 2.3.5. Adds opt-in NVIDIA 580 driver extensions (open and proprietary) and PCIe precision time measurement for supported hardware. | **Yes.** Relevant for driver or kernel evaluation, not necessary to obtain signed extensions. |
-| **[Alpha 4890.0.0][alpha]** (24 Nov) | Linux 6.18.64 and systemd 261, with containerd 2.4.2. Notably [fixes SELinux labels][labels] on OS-dependent extensions and configuration extensions. Also adds Outscale cloud images. | **Yes.** The labeling fix is distinct from signing; it can be evaluated separately. |
-| **[LTS 4081.3.12][lts]** (29 Oct) | Maintenance line: Linux 6.6.160, systemd 255, containerd 1.7.21. This patch includes kernel security updates and removes 49 email-only certificate authorities from the system TLS trust bundle. | **No.** Its tagged builder writes plain SquashFS. It also predates ACL's 4459 base. |
-
-Two **historical Stable releases** explain the upgrade path. Neither is today's
-Stable channel head:
-
-| Historical release | What that Stable line brought | Signed extension images? |
-| --- | --- | --- |
-| [4459.2.4][4459-4] (ACL baseline) | The [4459 line][4459] added optional OverlayBD and Incus extensions and signed out-of-tree NVIDIA/ZFS kernel modules for Secure Boot. | **No.** The modules can be signed while the containing extension remains plain SquashFS. |
-| [4593.2.5][4593-5] (intermediate) | The [4593 line][4593] added a smaller two-stage boot image, larger boot/OS partitions, and support for private extension download servers. | **No.** These are boot and distribution changes, not extension integrity. |
-
-Channel versions and component versions were cross-checked against the
-[upstream channel index][channels]; each release links to its tagged notes.
-The signing distinction was also checked in `flatcar/scripts`' `build_sysext`
-at **each of the six tags**. The detailed tables below explain which upstream
-changes actually apply to ACL.
+| [4459.2.4][4459-4] - ACL baseline | The [4459 line][4459] added optional OverlayBD and Incus extensions and signed NVIDIA/ZFS kernel modules for Secure Boot. | **No.** The kernel module can be signed while its containing extension is still plain SquashFS. |
+| [4593.2.5][4593-5] - only intermediate Stable line | The [4593 line][4593] added a smaller two-stage boot image, larger boot and OS partitions, and private extension download servers. | **No.** These changes affect boot and distribution, not extension integrity. |
+| **[4757.2.4][4757-4] - latest Stable and recommended target** | The [4757 line][4757] added signed OS and OEM extensions, earlier extension mounting, and systemd-managed `/etc` defaults. The `.2.4` patch also changed how settings reach the SDK. | **Yes, for Flatcar's OS-dependent and OEM extensions.** `4757.2.0` was the first Stable release to ship that format. The ACL RPM path still needs its own integration. |
 
 ## Recommendation for ACL
 
@@ -36,7 +19,7 @@ as ACL's next image-builder baseline. Do not ship an intermediate 4593 rebase.**
 ACL is based on [Stable 4459.2.4][baseline-manifest]. The 4757 line is the first
 Stable line that ships signed, dm-verity-backed system extensions: optional
 OS components whose contents are checked as they are read. It gives ACL a
-released implementation to build on without taking a Beta or Alpha dependency.
+released implementation to build on.
 
 **What ACL gets:** a newer SDK, tools for assembling AMD64 and ARM64 images, and
 explicit handling of build and test settings. **What it does not get:** a new
@@ -55,13 +38,12 @@ runtime validation.
 
 | Candidate | Measured overlap with ACL | Decision |
 | --- | ---: | --- |
+| Stay on [4459.2.4][4459-4] | No rebase | Narrowest option if extension integrity is the only goal: port the signing changes without refreshing the SDK. |
 | [4593.2.5 Stable][4593-5] | 8 conflicting paths | Useful as a debugging checkpoint, not a shipping target. Its main changes are boot and disk layout, neither of which ACL adopts on its primary boot path. Its extensions are not signed. |
 | **[4757.2.4 Stable][4757-4]** | **40 conflicting paths** | **Best fit.** It includes the signed-extension format introduced in [4757.2.0][4757], has subsequent Stable fixes, and is the target on which we completed the ACL replay. |
-| [4865.1.0 Beta][beta] | 41 conflicting paths | An option for testing future upstream compatibility. It offers no necessary advantage for signed extensions over 4757 and adds prerelease qualification risk. |
-| [4890.0.0 Alpha][alpha] | 45 conflicting paths | Useful as a reference for its [extension SELinux labeling fix][labels], not a production base. Evaluate that fix separately if ACL shows the same problem. |
 
 These are **conflicting paths, not days or counts of broken features**. For
-each tag we applied the same net changes from ACL [`424dd38a`][acl-before] in a
+each newer Stable tag we applied the same net changes from ACL [`424dd38a`][acl-before] in a
 three-way Git comparison using `stable-4459.2.4` as the base.
 
 ## How difficult is the rebase?
@@ -144,15 +126,11 @@ Upstream sources: [full tag diff][upstream-diff], [4593 Stable changes][4593],
 [acl-after]: https://github.com/microsoft/azure-container-linux/commit/1dbd1b6aa3a981acd9eb7520527dabb06299ab9d
 [baseline-manifest]: https://github.com/microsoft/azure-container-linux/blob/424dd38a021e5db60c8310556866380aa9a27329/sdk_container/.repo/manifests/version.txt
 [channels]: https://www.flatcar.org/releases/
-[lts]: https://github.com/flatcar/scripts/releases/tag/lts-4081.3.12
 [4459]: https://github.com/flatcar/scripts/releases/tag/stable-4459.2.0
 [4459-4]: https://github.com/flatcar/scripts/releases/tag/stable-4459.2.4
 [integration]: https://github.com/microsoft/azure-container-linux/commit/3ca12b16d8f93f63b58a2f3c2d0fd9169ec003cb
 [bootstrap-fix]: https://github.com/microsoft/azure-container-linux/commit/7ff0a8f414769452c427a75f4b5422a2449ef474
 [4593-5]: https://github.com/flatcar/scripts/releases/tag/stable-4593.2.5
-[beta]: https://github.com/flatcar/scripts/releases/tag/beta-4865.1.0
-[alpha]: https://github.com/flatcar/scripts/releases/tag/alpha-4890.0.0
-[labels]: https://github.com/flatcar/scripts/pull/4385
 [manifest]: ../../sdk_container/.repo/manifests/version.txt
 [helpers]: ../../build_library/build_image_util.sh#L109-L125
 [sdk-wrapper]: ../../run_sdk_container
