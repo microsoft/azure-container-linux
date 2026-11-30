@@ -93,7 +93,7 @@ fi
 # Check enforcement after the log scan; subsequent invocations exclude only
 # the probe's narrowly identified AVCs.
 check_enforced_denial() (
-    local file context error_file executable status
+    local file context context_file error_file executable status
     [ "$(getenforce)" = "Enforcing" ] || {
         echo "❌ FAILED: SELinux is not enforcing"
         return 1
@@ -114,7 +114,11 @@ check_enforced_denial() (
         rm -f -- "$file" "$error_file"
         return 1
     }
-    trap 'rm -f -- "$file" "$error_file" "$executable"' EXIT
+    context_file=$(mktemp /tmp/acl-selinux-context.XXXXXX) || {
+        rm -f -- "$file" "$error_file" "$executable"
+        return 1
+    }
+    trap 'rm -f -- "$file" "$error_file" "$executable" "$context_file"' EXIT
     printf 'SELinux denial probe\n' > "$file"
     chmod 644 "$file"
     chcon -t shadow_t "$file"
@@ -137,12 +141,16 @@ check_enforced_denial() (
         return 1
     }
 
-    context=$(runcon -u system_u -r system_r -t container_t -l s0 -- "$executable" /proc/self/attr/current 2>"$error_file") || {
+    # The confined process must be able to write both redirected streams.
+    chcon -t container_file_t "$context_file" "$error_file"
+    if ! runcon -u system_u -r system_r -t container_t -l s0 -- "$executable" /proc/self/attr/current >"$context_file" 2>"$error_file"; then
         echo "❌ FAILED: Cannot enter the confined container_t domain"
         cat "$error_file"
+        cat "$context_file"
         dmesg | grep -E 'avc:[[:space:]]+denied' | tail -n 10 || true
         return 1
-    }
+    fi
+    context=$(cat "$context_file")
     [[ "$context" == system_u:system_r:container_t:s0 ]] || {
         echo "❌ FAILED: Probe process has unexpected context: $context"
         return 1

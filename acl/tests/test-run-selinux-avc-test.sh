@@ -4,12 +4,13 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 OUTPUT=$(mktemp)
-trap 'rm -f -- "$OUTPUT"' EXIT
+LABEL_LOG=$(mktemp)
+export LABEL_LOG
+trap 'rm -f -- "$OUTPUT" "$LABEL_LOG"' EXIT
 
 dmesg() { printf '%s\n' "${DMESG_LOG:-boot completed}"; }
 journalctl() { printf '%s\n' "${JOURNAL_LOG:-}"; }
 getenforce() { printf '%s\n' "${MODE:-Enforcing}"; }
-chcon() { :; }
 stat() {
     if [[ "$3" == *acl-selinux-cat.* ]]; then
         printf '%s\n' 'system_u:object_r:container_file_t:s0'
@@ -17,10 +18,18 @@ stat() {
         printf '%s\n' 'system_u:object_r:shadow_t:s0'
     fi
 }
+chcon() {
+    printf '%s\n' "$*" >> "$LABEL_LOG"
+}
 runcon() {
     while [[ "$1" != -- ]]; do shift; done
     shift
     if [[ "$2" == /proc/self/attr/current ]]; then
+        grep -Eq '^-t container_file_t /tmp/acl-selinux-context\.[^ ]+ /tmp/acl-selinux-error\.[^ ]+$' "$LABEL_LOG" || {
+            echo 'Runcon streams were not labeled for the confined domain' >&2
+            return 1
+        }
+        [[ "${CONTEXT_CAPTURE_WRITABLE:-true}" == true ]] || return 1
         if [[ "${CONTEXT_ERROR:-}" == true ]]; then
             echo 'runcon: probe executable: Permission denied' >&2
             return 1
@@ -37,6 +46,7 @@ export -f dmesg journalctl getenforce chcon stat runcon
 
 check_case() {
     local name="$1" expected_status="$2" expected_output="$3" status=0
+    : > "$LABEL_LOG"
     bash "$SCRIPT_DIR/run-selinux-avc-test.sh" > "$OUTPUT" 2>&1 || status=$?
     if [[ "$status" -ne "$expected_status" ]] || ! grep -Fq "$expected_output" "$OUTPUT"; then
         printf 'FAIL: %s (status %s, expected %s)\n' "$name" "$status" "$expected_status" >&2
@@ -47,6 +57,10 @@ check_case() {
 }
 
 check_case 'confined read is denied' 0 'Enforcing SELinux denied container_t read of shadow_t'
+CONTEXT_CAPTURE_WRITABLE=false
+export CONTEXT_CAPTURE_WRITABLE
+check_case 'inaccessible context output fails' 1 'Cannot enter the confined container_t domain'
+unset CONTEXT_CAPTURE_WRITABLE
 CONTEXT_ERROR=true
 export CONTEXT_ERROR
 check_case 'failed domain entry reports error' 1 'runcon: probe executable: Permission denied'
