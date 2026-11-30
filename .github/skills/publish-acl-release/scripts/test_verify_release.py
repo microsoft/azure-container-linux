@@ -1,0 +1,305 @@
+#!/usr/bin/env python3
+"""Behavioral tests; all Git history and evidence are temporary."""
+
+import copy
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+import verify_release as verify
+
+ROOT = Path(__file__).resolve().parents[4]
+sys.path.insert(0, str(ROOT / "build_library" / "rpm"))
+import generate_package_manifest as generator
+
+
+class EvidenceTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.directory = Path(self.temporary.name)
+
+    def write_json(self, filename, content):
+        path = self.directory / filename
+        path.write_text(json.dumps(content), encoding="utf-8")
+        return path
+
+    def manifest(self, filename, packages):
+        entries = [generator.create_package(name, epoch, version, release, arch)
+                   for name, epoch, version, release, arch in packages]
+        document = generator.create_package_manifest("azurecontainerlinux", "1.0", entries, 0)
+        return self.write_json(filename, document)
+
+    def artifact(self, path, arch="AMD64", component="os"):
+        return {"architecture": arch, "component": component, "status": "available",
+                "artifact": f"verified-build/{arch}/{component}", "path": str(path),
+                "provenance": "final-manifest", "evidence": "verified publication/artifact mapping"}
+
+    def inventory(self, filename, entries):
+        return self.write_json(filename, {"image": "azure", "artifacts": entries})
+
+    def os_entries(self, version="1"):
+        return [self.artifact(self.manifest(f"{arch}-{version}.json",
+                     [("base", "", version, "1.azl3", rpm_arch)]), arch)
+                for arch, rpm_arch in [("AMD64", "x86_64"), ("ARM64", "aarch64")]]
+
+    def cli(self, *args, env=None):
+        return subprocess.run([sys.executable, str(Path(verify.__file__)), *map(str, args)],
+                              capture_output=True, text=True, encoding="utf-8", env=env)
+
+
+class ReleaseTests(EvidenceTests):
+    def test_epoch_multiversion_and_metadata_normalization(self):
+        before = self.manifest("before.json", [
+            ("kernel", "", "6.6", "1", "x86_64"), ("kernel", "", "6.7", "1", "x86_64"),
+            ("gpg-pubkey", "", "1", "1", "noarch"), ("libstdc++", "", "2", "1", "x86_64")])
+        after = self.manifest("after.json", [
+            ("kernel", "0", "6.7", "1", "x86_64"), ("kernel", "", "6.8", "1", "x86_64"),
+            ("gpg-pubkey", "", "2", "1", "noarch"), ("libstdc++", "00", "2", "1", "x86_64")])
+        document = verify.read_json(after)
+        document["documentNamespace"] = "urn:changed"
+        document["creationInfo"]["created"] = "2030-01-01T00:00:00Z"
+        document["packages"].append(copy.deepcopy(next(
+            package for package in document["packages"] if package["name"] == "kernel")))
+        after = self.write_json("after.json", document)
+        old, _ = verify.read_manifest(before, "AMD64")
+        new, evidence = verify.read_manifest(after, "AMD64")
+        self.assertEqual(len(old[("kernel", "x86_64")]), 2)
+        self.assertEqual(evidence["duplicate_entries"], 1)
+        self.assertEqual(evidence["package_count"], 3)
+        self.assertEqual(verify.package_changes(old, new), [
+            {"package": "kernel", "rpm_architecture": "x86_64", "kind": "updated",
+             "before": "6.6-1", "after": "6.8-1"}])
+        self.assertEqual(len(evidence["sha256"]), 64)
+
+    def test_rpm_ordering_not_lexical_or_semver(self):
+        for lower, higher in [
+            ("1-1", "1-2"), ("1.9-1", "1.10-1"), ("9-1", "1:1-1"),
+            ("1~rc1-1", "1-1"), ("1-1", "1^git1-1"), ("1^git1-1", "1.1-1"),
+            ("1a-1", "1.1-1"), ("1-9.azl3", "1-10.azl3"),
+        ]:
+            with self.subTest(lower=lower, higher=higher):
+                a, b = verify.EVR.parse(lower), verify.EVR.parse(higher)
+                self.assertLess(verify.compare_evr(a, b), 0)
+                self.assertGreater(verify.compare_evr(b, a), 0)
+        self.assertEqual(verify.compare_evr(verify.EVR.parse("1.01-1"),
+                                           verify.EVR.parse("1.1-1")), 0)
+        for invalid in ("-1:1-1", "noepoch:1-1", "1", "1:", "1-"):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                verify.EVR.parse(invalid)
+
+    def test_transitions_keep_all_versions_and_rpm_architectures(self):
+        def evrs(*versions):
+            return {verify.EVR.parse(version) for version in versions}
+        before = {("a", "x86_64"): evrs("1-1", "2-1", "3-1"),
+                  ("b", "noarch"): evrs("2:1-1"), ("c", "noarch"): evrs("1-1"),
+                  ("a", "noarch"): evrs("1-1")}
+        after = {("a", "x86_64"): evrs("2-1", "4-1"),
+                 ("b", "noarch"): evrs("1:99-1"), ("d", "noarch"): evrs("1-1"),
+                 ("a", "noarch"): evrs("1-1")}
+        changes = verify.package_changes(before, after)
+        self.assertEqual([change["kind"] for change in changes],
+                         ["updated", "removed", "downgraded", "removed", "added"])
+        self.assertEqual(changes[2]["before"], "2:1-1")
+
+    def test_equivalent_multiversion_pairing_is_stable_across_hash_seeds(self):
+        baseline_entries = self.os_entries()
+        target_entries = copy.deepcopy(baseline_entries)
+        old = self.manifest("equivalent.json", [
+            ("kernel", "", "1.01", "1", "x86_64"),
+            ("kernel", "", "1.1", "1", "x86_64")])
+        new = self.manifest("new.json", [("kernel", "", "2", "1", "x86_64")])
+        baseline_entries[0] = self.artifact(old)
+        target_entries[0] = self.artifact(new)
+        baseline = self.inventory("baseline.json", baseline_entries)
+        target = self.inventory("target.json", target_entries)
+        outputs = []
+        for seed in ("1", "4", "17"):
+            result = self.cli("packages", "--baseline", baseline, "--target", target,
+                              env={**os.environ, "PYTHONHASHSEED": seed})
+            self.assertEqual(result.returncode, 0, result.stderr)
+            outputs.append(result.stdout)
+        self.assertEqual(len(set(outputs)), 1)
+        changes = json.loads(outputs[0])["components"][0]["changes"]
+        self.assertEqual([(item["kind"], item["before"]) for item in changes],
+                         [("updated", "1.01-1"), ("removed", "1.1-1")])
+
+    def test_spdx_purl_conflicts_and_wrong_architecture_fail_closed(self):
+        path = self.manifest("bad.json", [("a", "", "1", "1", "x86_64")])
+        with self.assertRaisesRegex(ValueError, "architecture"):
+            verify.read_manifest(path, "ARM64")
+        document = verify.read_json(path)
+        document["packages"][1]["versionInfo"] = "2:1-1"
+        self.write_json("bad.json", document)
+        with self.assertRaisesRegex(ValueError, "disagree"):
+            verify.read_manifest(path, "AMD64")
+        document["packages"] = [document["packages"][0]]
+        self.write_json("bad.json", document)
+        with self.assertRaisesRegex(ValueError, "no RPM"):
+            verify.read_manifest(path, "AMD64")
+
+    def test_component_availability_is_not_a_package_removal(self):
+        entries = self.os_entries() + [
+            {"architecture": "ARM64", "component": "nvidia-cuda", "status": "not-built",
+             "reason": "verified architecture-specific availability"}]
+        baseline = self.inventory("baseline.json", entries)
+        manifest = self.manifest("cuda.json", [("cuda", "", "1", "1", "x86_64")])
+        target = self.inventory("target.json", entries + [self.artifact(manifest, component="nvidia-cuda")])
+        result = verify.compare_packages(baseline, target)
+        self.assertFalse(result["comparison_complete"])
+        self.assertEqual(result["components"][0]["status"], "unverified")
+        self.assertEqual(result["components"][0]["changes"], [])
+        absent = {"architecture": "AMD64", "component": "nvidia-cuda",
+                  "status": "not-built", "reason": "not shipped at baseline"}
+        self.inventory("baseline.json", entries + [absent])
+        result = verify.compare_packages(baseline, target)
+        self.assertTrue(result["comparison_complete"])
+        self.assertEqual(result["components"][0]["status"], "added-component")
+        self.assertEqual(result["components"][0]["changes"][0]["kind"], "added")
+        absent["status"] = "unavailable"
+        self.inventory("baseline.json", entries + [absent])
+        process = self.cli("packages", "--baseline", baseline, "--target", target)
+        self.assertEqual(process.returncode, 1, process.stderr)
+        self.assertFalse(json.loads(process.stdout)["comparison_complete"])
+
+    def test_scope_and_inventory_validation(self):
+        entries = self.os_entries()
+        baseline = self.inventory("baseline.json", entries)
+        self.assertTrue(verify.compare_packages(baseline, baseline)["comparison_complete"])
+        missing_arm = self.inventory("missing-arm.json", entries[:1])
+        self.assertFalse(verify.compare_packages(missing_arm, missing_arm)["comparison_complete"])
+        for component in ("docker", "lisa-testing", "qemu", "nvidia-"):
+            with self.subTest(component=component):
+                path = self.inventory("bad.json", entries + [
+                    self.artifact(entries[0]["path"], component=component)])
+                with self.assertRaisesRegex(ValueError, "out-of-scope"):
+                    verify.load_inventory(path)
+        duplicate = self.inventory("bad.json", entries + entries[:1])
+        with self.assertRaisesRegex(ValueError, "duplicate artifact"):
+            verify.load_inventory(duplicate)
+        entries[0]["provenance"] = "pre-cleanup-rpmdb"
+        process = self.cli("packages", "--baseline", baseline,
+                           "--target", self.inventory("bad.json", entries))
+        self.assertEqual(process.returncode, 2)
+        self.assertIn("final manifest provenance", process.stderr)
+
+    def test_parity_reports_package_differences_not_arch_suffixes(self):
+        entries = self.os_entries()
+        path = self.inventory("parity.json", entries)
+        self.assertEqual(verify.compare_architectures(path)["components"][0]["status"], "equal")
+        arm = self.manifest("arm-new.json", [("base", "", "2", "1.azl3", "aarch64")])
+        entries[1] = self.artifact(arm, "ARM64")
+        path = self.inventory("parity.json", entries)
+        result = verify.compare_architectures(path)
+        self.assertEqual(result["components"][0]["status"], "different")
+        self.assertEqual(len(result["components"][0]["differences"]), 1)
+
+
+class CommitTests(EvidenceTests):
+    def setUp(self):
+        super().setUp()
+        self.repo = self.directory / "repo"
+        self.repo.mkdir()
+        self.git("init", "-b", "main")
+        self.git("config", "user.name", "Release Test")
+        self.git("config", "user.email", "test@example.invalid")
+        self.git("config", "commit.gpgsign", "false")
+        self.git("config", "core.hooksPath", "")
+        self.commit("base", "base")
+        self.baseline = self.git("rev-parse", "HEAD").strip()
+
+    def git(self, *args):
+        return verify.git(self.repo, *args)
+
+    def commit(self, filename, message):
+        (self.repo / filename).write_text(message, encoding="utf-8")
+        self.git("add", "--", filename)
+        self.git("commit", "-m", message)
+        return self.git("rev-parse", "HEAD").strip()
+
+    def test_inventory_includes_side_branch_merge_revert_bodies_and_files(self):
+        direct = self.commit("direct", "Direct commit\n\nFull explanatory body")
+        self.git("checkout", "-b", "side")
+        side = self.commit("side", "Side change (#10)")
+        self.git("checkout", "main")
+        main = self.commit("main", "Main change")
+        self.git("merge", "--no-ff", "side", "-m", "Merge side")
+        merge = self.git("rev-parse", "HEAD").strip()
+        self.git("revert", "--no-edit", direct)
+        target = self.git("rev-parse", "HEAD").strip()
+        inventory = verify.commit_inventory(self.repo, self.baseline, target)
+        self.assertEqual(inventory["commit_count"], 5)
+        commits = {commit["sha"]: commit for commit in inventory["commits"]}
+        self.assertEqual(set(commits), {direct, side, main, merge, target})
+        self.assertIn("Full explanatory body", commits[direct]["message"])
+        self.assertEqual(len(commits[merge]["parents"]), 2)
+        self.assertEqual(commits[merge]["files"], [{"status": "A", "path": "side"}])
+        self.assertEqual(commits[target]["files"], [{"status": "D", "path": "direct"}])
+
+    def test_ledger_requires_every_sha_once_and_reference_in_notes(self):
+        a = self.commit("a", "A (#10)")
+        b = self.commit("b", "B (#10)")
+        inventory = verify.commit_inventory(self.repo, self.baseline, b)
+        url = "https://github.com/microsoft/azure-container-linux/pull/10"
+        ledger = self.write_json("accounting.json", {"entries": [{"commits": [a, b], "reference": url}]})
+        notes = self.directory / "notes.md"
+        notes.write_text(f"## Pull requests and commits\n\n- A and B. ([PR #10]({url}))\n", encoding="utf-8")
+        self.assertTrue(verify.check_accounting(inventory, ledger, notes)["complete"])
+        self.write_json("accounting.json", {"entries": [{"commits": [a, a, "f" * 40], "reference": url}]})
+        errors = verify.check_accounting(inventory, ledger, notes)["errors"]
+        self.assertTrue(any("multiply accounted" in error for error in errors))
+        self.assertTrue(any("unaccounted" in error for error in errors))
+        self.assertTrue(any("out-of-range" in error for error in errors))
+        self.write_json("accounting.json", {"entries": [{"commits": [a, b], "reference": url}]})
+        notes.write_text(f"## Changes\n\n- A and B. ([PR #10]({url}))\n\n## Pull requests and commits\n", encoding="utf-8")
+        self.assertFalse(verify.check_accounting(inventory, ledger, notes)["complete"])
+        process = self.cli("commits", "--repository", self.repo, "--baseline", self.baseline,
+                           "--target", b, "--accounting", ledger, "--notes", notes)
+        self.assertEqual(process.returncode, 1, process.stderr)
+
+    def test_notes_cannot_add_or_repeat_unaccounted_inventory_references(self):
+        sha = self.commit("a", "A")
+        inventory = verify.commit_inventory(self.repo, self.baseline, sha)
+        url = f"https://github.com/microsoft/azure-container-linux/commit/{sha}"
+        ledger = self.write_json("ledger.json", {"entries": [{"commits": [sha], "reference": url}]})
+        notes = self.directory / "notes.md"
+        bullet = f"- A. ([commit]({url}))\n"
+        header = "## Pull requests and commits\n\n"
+        notes.write_text(header + bullet, encoding="utf-8")
+        self.assertTrue(verify.check_accounting(inventory, ledger, notes)["complete"])
+        extra_url = "https://github.com/microsoft/azure-container-linux/commit/" + "f" * 40
+        notes.write_text(header + bullet + f"- Extra. ([commit]({extra_url}))\n", encoding="utf-8")
+        errors = verify.check_accounting(inventory, ledger, notes)["errors"]
+        self.assertTrue(any("unaccounted public inventory reference" in error for error in errors))
+        notes.write_text(header + bullet + bullet, encoding="utf-8")
+        errors = verify.check_accounting(inventory, ledger, notes)["errors"]
+        self.assertTrue(any("repeated public inventory reference" in error for error in errors))
+        notes.write_text("Mention ## Pull requests and commits\n\n" + bullet, encoding="utf-8")
+        self.assertFalse(verify.check_accounting(inventory, ledger, notes)["complete"])
+        notes.write_text(header + bullet, encoding="utf-8")
+        self.write_json("ledger.json", {"entries": [{"commits": [sha], "reference": extra_url}]})
+        errors = verify.check_accounting(inventory, ledger, notes)["errors"]
+        self.assertTrue(any("does not match its ledger SHA" in error for error in errors))
+
+    def test_empty_range_and_invalid_baselines(self):
+        result = verify.commit_inventory(self.repo, self.baseline, self.baseline)
+        self.assertEqual(result["commit_count"], 0)
+        later = self.commit("later", "Later")
+        with self.assertRaises(ValueError):
+            verify.commit_inventory(self.repo, later, self.baseline)
+        process = self.cli("commits", "--repository", self.repo, "--baseline", "missing-ref",
+                           "--target", later)
+        self.assertEqual(process.returncode, 2)
+        self.assertIn("release verification failed", process.stderr)
+        clone = self.directory / "shallow"
+        verify.git(self.directory, "clone", "--depth=1", self.repo.as_uri(), str(clone))
+        with self.assertRaisesRegex(ValueError, "non-shallow"):
+            verify.commit_inventory(clone, "HEAD", "HEAD")
+
+
+if __name__ == "__main__":
+    unittest.main()

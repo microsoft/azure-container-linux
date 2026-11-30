@@ -73,3 +73,184 @@ the release identifies a specific **image version**, not just source code.
 The skill does not create a PR. Propose changes to the skill or this guide
 through a normal PR against `aclmain`; publishing a release remains a
 separate, explicit maintainer action.
+
+## Executable verification
+
+The skill invokes
+[verify_release.py](../../.github/skills/publish-acl-release/scripts/verify_release.py)
+for deterministic checks. It requires Python 3.10+ and Git, with no third-party
+Python dependencies. Run the examples from the repository root. All commands
+are read-only with respect to the repository, tags, releases, and input evidence;
+they never fetch, switch branches, or publish. Redirect their JSON output into
+the local **private evidence directory**, outside the checkout.
+
+Exit codes are **0** for a completed comparison/accounting check, **1** for
+incomplete package coverage or failed commit accounting, and **2** for invalid
+input or command failure (including Git errors). Package changes and cross-arch
+differences do not themselves cause failure. Exit 0 does **not** establish that
+the artifacts shipped, that the inventory lists every shipped sysext, that the
+packages have a particular origin, or that publication is approved.
+
+### Package inventories and comparisons
+
+Prepare one JSON inventory for each confirmed publication. This minimal
+example includes the two OS images; add **every selected Azure sysext** from
+the publication's artifact inventory as its own entry. The supported components
+are `os`, `containerd`, individual `nvidia-*` names, and `oem-azure`. Other
+components (including `docker`, `lisa-testing`, and QEMU companions) are rejected.
+Do not filter package names within selected manifests.
+
+```json
+{
+  "image": "azure",
+  "artifacts": [
+    {
+      "architecture": "AMD64",
+      "component": "os",
+      "status": "available",
+      "artifact": "<exact published producer artifact identity>",
+      "path": "amd64/package-manifest.spdx.json",
+      "provenance": "final-manifest",
+      "evidence": "<private record connecting this final manifest to the publication>"
+    },
+    {
+      "architecture": "ARM64",
+      "component": "os",
+      "status": "available",
+      "artifact": "<exact published producer artifact identity>",
+      "path": "arm64/package-manifest.spdx.json",
+      "provenance": "final-manifest",
+      "evidence": "<private record connecting this final manifest to the publication>"
+    }
+  ]
+}
+```
+
+Paths are absolute or relative to the inventory file. Use the actual final
+`package-manifest.spdx.json` or `package-manifest.<sysext>.spdx.json`, not a
+filesystem-scanned SBOM or a pre-cleanup RPM listing. The parser accepts the
+SPDX 2.2/2.3 RPM purls emitted by the manifest generator, checks names,
+architectures and EVRs against `versionInfo`, and rejects unsupported evidence.
+The inventory's provenance/evidence fields are **maintainer-verified assertions**,
+not facts the tool can independently authenticate.
+
+For unavailable evidence, use an entry with `architecture`, `component`,
+`"status": "unavailable"` and a nonempty `reason`; omit `path`. Use
+`"status": "not-built"` and a reason only for a verified unbuilt/unshipped
+component/architecture, not for missing evidence. Both OS architectures are
+required and cannot be `not-built`. A component present on only one side of
+a comparison must have an explicit entry on the other side. A missing entry or
+an unavailable manifest yields `unverified`, **not** package additions/removals
+or "no changes." Sysexts omitted from both inventories cannot be detected:
+verify the inventories against the publication records before running.
+
+If final manifests are unavailable, the skill permits only **exact final
+manifest-generation inputs verified as consumed by the pinned build**.
+For a verified `container-manifest-2` input, convert it locally with the existing
+generator, using the confirmed artifact identity/version and creation epoch:
+
+```powershell
+python build_library/rpm/generate_package_manifest.py --packages-file <verified-final-input> --manifest-file <local-derived.spdx.json> --manifest-name <artifact-name> --manifest-version <version> --created-epoch <epoch>
+```
+
+Use `"provenance": "verified-final-inputs"` and record the original input
+path/digest, pinned code, and consumption evidence in `evidence` and the private
+note. This conversion is not extraction from a shipped image; disclose the
+indirect inventory provenance publicly. If consumption cannot be verified,
+mark the component `unavailable`. Final Azure images have no rpmdb:
+finalization writes the os-manifest after package cleanup, then deletes `/var`.
+
+```powershell
+python .github/skills/publish-acl-release/scripts/verify_release.py packages --baseline <baseline-inventory.json> --target <target-inventory.json> > <private-package-diff.json>
+python .github/skills/publish-acl-release/scripts/verify_release.py parity --inventory <target-inventory.json> > <private-architecture-diff.json>
+```
+
+The first command compares each architecture/component independently, retaining
+full RPM epoch/version/release and RPM architecture identities. Absent and
+explicit zero epochs compare equally. Document metadata, the described SPDX
+root, and `gpg-pubkey` entries are ignored. Distinct installed versions are
+preserved; repeated identical NEVRAs are counted in `duplicate_entries` and
+deduplicated, not mistaken for additional installed versions. Exact unchanged
+identities are matched first. Remaining versions are paired oldest-first using
+RPM ordering (including numeric segments, `~`, and `^`); excess versions are
+additions/removals. RPM-equivalent spellings use a textual ordering tie-breaker
+so the output is reproducible across processes. This pairing describes an inventory delta,
+**not** the package manager's actual upgrade transaction. RPM-equivalent but
+differently spelled EVRs are labeled `equivalent`, not upgrades/downgrades.
+
+The output includes per-manifest SHA-256 digests, paths, unique package counts,
+artifact/provenance evidence, coverage, and sorted changes. It distinguishes
+verified component additions/removals, unchanged components, and missing evidence.
+Use these results for the public component subsections, coalescing matching
+transitions across architectures only within the same component. Do not copy
+the raw JSON into public notes: paths, artifact identities, and evidence can
+be private.
+
+`parity` compares package name/EVR sets between AMD64 and ARM64, ignoring RPM
+architecture suffixes only in this cross-architecture view. It reports all
+differences for review and explicitly distinguishes verified
+architecture-specific component availability. It does not decide which
+package differences are expected, prove equal image contents, or infer CVEs.
+
+### Complete commit accounting
+
+After fetching the relevant public refs without changing the working tree:
+
+```powershell
+python .github/skills/publish-acl-release/scripts/verify_release.py commits --repository <checkout> --baseline <baseline> --target <target> > <private-commits.json>
+```
+
+The command resolves tags/refs to full commit SHAs, requires ancestry and a
+non-shallow checkout, enumerates the complete `baseline..target` range, and
+cross-checks `git rev-list --count`. It includes merges, side-branch commits,
+reverts, direct commits, full commit bodies, parent SHAs, and first-parent
+file changes (without rename detection). Equal endpoints produce an honest
+zero-commit range. Invalid/divergent refs fail, rather than producing an empty
+inventory. It does not choose a shipped baseline. For an approved initial
+release, use only its approved, clearly labeled source-development range;
+if no such range was chosen, the comparison is not applicable.
+
+Use the skill's paginated GitHub commit-to-PR lookups to verify each association
+and merged PR's authorship, body, and changed files. Create a private JSON
+ledger grouping commits by verified public PR or direct commit:
+
+```json
+{
+  "entries": [
+    {
+      "reference": "https://github.com/microsoft/azure-container-linux/pull/123",
+      "commits": ["<full SHA belonging to this PR>", "<another full SHA in this PR>"]
+    },
+    {
+      "reference": "https://github.com/microsoft/azure-container-linux/commit/<full SHA>",
+      "commits": ["<same full SHA>"]
+    }
+  ]
+}
+```
+
+```powershell
+python .github/skills/publish-acl-release/scripts/verify_release.py commits --repository <checkout> --baseline <baseline> --target <target> --accounting <private-accounting.json> --notes <public-draft.md> > <private-accounting-result.json>
+```
+
+Every inventoried SHA must appear exactly once, with no out-of-range SHAs.
+Each ledger entry's canonical public PR/commit URL must occur as a Markdown
+link in a single-line bullet under `## Pull requests and commits`. References
+in that section must also appear in the ledger, without repeated public
+references or repeated ledger entries for one reference. Direct
+commit URLs must match their ledger SHA. Empty ranges use `"entries": []`.
+The tool checks exact ledger coverage and reference presence, **not** the
+truth of PR membership, affiliation, prose, or links' network availability.
+Those remain evidence-based agent/maintainer checks. Repeat these commands
+against the reviewed files before publishing, without regenerating the draft.
+
+### Testing the tooling
+
+```powershell
+python -m unittest discover -s .github/skills/publish-acl-release/scripts -p "test_*.py" -v
+```
+
+The tests use temporary Git repositories and manifests from the existing
+generator; they do not need build credentials or release permissions. The
+`Release verification tooling` GitHub workflow runs them on relevant PRs and
+changes to `aclmain`. Image builds and runtime behavior are unaffected.
