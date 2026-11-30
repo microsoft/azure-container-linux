@@ -137,8 +137,10 @@ check_enforced_denial() (
         return 1
     }
 
-    context=$(runcon -u system_u -r system_r -t container_t -l s0 -- "$executable" /proc/self/attr/current) || {
+    context=$(runcon -u system_u -r system_r -t container_t -l s0 -- "$executable" /proc/self/attr/current 2>"$error_file") || {
         echo "❌ FAILED: Cannot enter the confined container_t domain"
+        cat "$error_file"
+        dmesg | grep -E 'avc:[[:space:]]+denied' | tail -n 10 || true
         return 1
     }
     [[ "$context" == system_u:system_r:container_t:s0 ]] || {

@@ -21,6 +21,10 @@ runcon() {
     while [[ "$1" != -- ]]; do shift; done
     shift
     if [[ "$2" == /proc/self/attr/current ]]; then
+        if [[ "${CONTEXT_ERROR:-}" == true ]]; then
+            echo 'runcon: probe executable: Permission denied' >&2
+            return 1
+        fi
         printf '%s\n' "${PROCESS_CONTEXT:-system_u:system_r:container_t:s0}"
     elif [[ "${READ_RESULT:-denied}" == denied ]]; then
         printf 'cat: %s: Permission denied\n' "$2" >&2
@@ -43,6 +47,10 @@ check_case() {
 }
 
 check_case 'confined read is denied' 0 'Enforcing SELinux denied container_t read of shadow_t'
+CONTEXT_ERROR=true
+export CONTEXT_ERROR
+check_case 'failed domain entry reports error' 1 'runcon: probe executable: Permission denied'
+unset CONTEXT_ERROR
 READ_RESULT=allowed
 export READ_RESULT
 check_case 'unexpectedly allowed read fails' 1 'Confined read was not denied as expected'
