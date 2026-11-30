@@ -78,3 +78,36 @@ The signed-Btrfs path currently skips the `/usr` no-denial assertion because
 of the known IPE/dm-verity/Btrfs trust issue. Passing the test does not resolve
 that limitation. Candidate-image and mode-toggle tests also do not establish
 production-signed COSI/A/B servicing or general signed-container qualification.
+
+### Generate a known IPE audit event
+
+Use this optional check when you want to verify logging, not to diagnose a
+past incident. Run it as root in the [node shell](ipe.md#before-you-begin)
+only where temporary test files are permitted. It copies `/usr/bin/true` to
+writable storage, runs the copy, and removes it on exit.
+
+```bash
+(
+  set -euo pipefail
+  test "$(cat /sys/kernel/security/ipe/enforce)" = 0
+  test "$(cat /sys/kernel/security/ipe/policies/acl_ipe_boot_policy/active)" = 1
+  probe="$(mktemp /var/tmp/acl-ipe-probe.XXXXXX)"
+  trap 'rm -- "$probe"' EXIT
+  cp /usr/bin/true "$probe"
+  chmod 0755 "$probe"
+  since="$(date -u +%FT%TZ)"
+  pid="$(bash -c 'printf "%s\n" "$$"; exec "$1"' -- "$probe")"
+  printf 'Executed %s with pid=%s and exit=0\n' "$probe" "$pid"
+  sleep 2
+  journalctl -b --since "$since" --no-pager -o cat |
+    grep -F "path=\"$probe\"" |
+    grep -E "(^|[[:space:]])pid=$pid([[:space:]]|$)" |
+    grep -E 'ipe_op=EXECUTE([[:space:]]|$)' |
+    grep -E 'enforcing=0([[:space:]]|$)' |
+    grep -E 'rule="[^"]*action=DENY"'
+)
+```
+
+The copy should run successfully and produce a `DENY` record matching its
+PID and path, with `enforcing=0`. If not, check [effective policy state and
+audit records](ipe.md#verify-effective-state).

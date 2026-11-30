@@ -17,9 +17,19 @@ containerd's configuration.
 | Access | Azure CLI access to the VM or AKS pool, and root access to the node |
 
 Use Bash, Azure CLI, and `jq`; for AKS, also use `kubectl` with the target
-cluster's kubeconfig. Run diagnostics as root on the node. For AKS, follow
-the [node-access guide](https://learn.microsoft.com/azure/aks/node-access)
-and run `chroot /host` in the node debug pod.
+cluster's kubeconfig. Run diagnostics as root on the node. On AKS, if
+authorized to create a privileged debug pod, run from your workstation:
+
+```bash
+kubectl get nodes -o wide
+read -rp 'Affected node name: ' NODE
+kubectl debug "node/$NODE" -it --profile=sysadmin \
+  --image=mcr.microsoft.com/azurelinux/busybox:1.36 -- chroot /host /bin/bash
+```
+
+This opens a node shell, not a shell in the workload. When done, `exit` and
+delete only the debug pod named by `kubectl debug`, in the namespace where
+you created it. See the [AKS node-access guide](https://learn.microsoft.com/azure/aks/node-access).
 
 This integration supports Azure UKI images, not GRUB, QEMU, or ACL-T images.
 
@@ -115,6 +125,11 @@ node's policy state or containerd configuration.
 When IPE audit is activated, containerd uses the EROFS profile. EROFS is a
 read-only filesystem used for container layers. The profile also enables
 discovery of dm-verity metadata for signed layers.
+
+An audit record can still say `dev="overlay"`: the container sees a merged
+filesystem, while IPE checks the backing file for dm-verity trust. ACL can
+also overlay the node's `/etc` and extend `/usr` with [system extensions](sysexts.md).
+The word `overlay` identifies neither a container nor a signature.
 
 The startup sequence is:
 
@@ -285,6 +300,9 @@ journalctl -b -u acl-ipe-load.service --no-pager
 | Missing or rejected policy | Not loaded | Unavailable | Does not prove IPE is working |
 
 If other policies appear under `policies/`, check their `active` files too.
+SELinux is independent: `cat /sys/fs/selinux/enforce` returns `1` when
+SELinux is enforcing. It is possible to have SELinux enforcing and **no
+active IPE policy**. An empty log query does not establish either mode.
 
 ### Containerd
 
@@ -312,41 +330,123 @@ workload health.
 
 ### Audit events
 
-Inspect the **full journal**, not only `journalctl -k` or dmesg:
+**A `DENY` record is not necessarily a failed command.** On the
+[node that logged it](#before-you-begin), find the event at the time of the
+incident. For a recent incident, start with the current boot and last five
+minutes. For an older one, use `journalctl --list-boots --utc` and set `boot`,
+`since`, and `until` to the retained boot ID and incident times in UTC.
 
 ```bash
-journalctl -b --no-pager -o cat | grep 'IPE_ACCESS'
+boot=$(tr -d '-' </proc/sys/kernel/random/boot_id)
+since='5 minutes ago'; until='now'   # Or absolute times, e.g. '2026-11-27 05:10:00 UTC'
+journalctl --boot="$boot" --utc --since="$since" --until="$until" \
+  _TRANSPORT=audit _AUDIT_TYPE=1420 --grep='action=DENY' \
+  -o verbose --output-fields=_HOSTNAME,_BOOT_ID,_AUDIT_ID,MESSAGE --no-pager
 ```
 
-With audit active, this optional test copies `/usr/bin/true` to writable
-storage, runs it, and looks for its DENY record. The copy is deleted on exit.
-Run it only where temporary test files are permitted.
+#### Did the operation fail?
+
+Linux writes separate records for **what IPE decided** (`IPE_ACCESS`) and
+**what the kernel actually did** (`SYSCALL`). Find the entry at the incident
+time and copy its `_AUDIT_ID` (not the `pid` inside `MESSAGE`). This command
+shows the records that Linux grouped under that ID:
+
+```bash
+read -rp 'Number after _AUDIT_ID=: ' id
+if [[ $id =~ ^[0-9]+$ ]]; then
+  journalctl --boot="$boot" _TRANSPORT=audit "_AUDIT_ID=$id" \
+    _AUDIT_TYPE=1420 _AUDIT_TYPE=1300 _AUDIT_TYPE=1400 -o cat --no-pager
+else
+  echo 'Enter only the digits after _AUDIT_ID= and retry.' >&2
+fi
+```
+
+For example, audit ID `71827` returned these records for one attempt to
+start `sleep` (unrelated fields omitted):
+
+```text
+IPE_ACCESS ... enforcing=0 pid=107667 comm="sh" path="/usr/bin/sleep" dev="overlay" ino=622066 rule="DEFAULT op=EXECUTE action=DENY"
+SYSCALL ... success=yes exit=0 ... pid=107667 ... comm="sleep" ...
+```
+
+**The shell started `sleep` successfully.** The first line says IPE would
+deny that file but was only auditing (`enforcing=0`). The second says the
+start succeeded (`success=yes`); it does not tell us whether `sleep` later
+finished successfully. If you see `success=no`, the call failed. Look in
+that same output for a SELinux `AVC` with `denied` and `permissive=0` before
+attributing the failure to SELinux. Without a matching `SYSCALL`, the
+outcome is unknown.
+
+#### Did the denial come from the node or a container?
+
+To identify the workload, use **`pid=107667` from the same record**. While
+that process was alive, two node lookups answered two different questions:
+
+| Question | Where to look | Result for this event |
+|---|---|---|
+| Who ran it? | `/proc/107667/cgroup` identifies the process's group. For a `kubepods` group, match its pod UID to `/var/log/pods/`. | Pod `kube-system/azuresecuritylinuxagent-hw2s8`. |
+| Which `sleep` did it use? | Compare `/usr/bin/sleep` on the node with `/proc/107667/root/usr/bin/sleep`, the same path as the process saw it. | The pod's inode (file number) was **622066**, matching the event. The node's was **737** on a different device. |
+
+This event was for **the pod's copy**. Neither the path nor `dev="overlay"`
+alone tells you that. A host service can use an overlay, and a pod can mount
+a host file.
+
+<details>
+<summary>Run the workload and file lookups for your event</summary>
+
+Run this block in the node shell where you set `boot`, using the timestamp,
+PID and path from **your** event. It skips the file lookup if `path=?` and
+stops if the process exited or its PID was reused.
 
 ```bash
 (
-  set -euo pipefail
-  test "$(cat /sys/kernel/security/ipe/enforce)" = 0
-  test "$(cat /sys/kernel/security/ipe/policies/acl_ipe_boot_policy/active)" = 1
-  probe="$(mktemp /var/tmp/acl-ipe-probe.XXXXXX)"
-  trap 'rm -- "$probe"' EXIT
-  cp /usr/bin/true "$probe"
-  chmod 0755 "$probe"
-  since="$(date -u +%FT%TZ)"
-  pid="$(bash -c 'printf "%s\n" "$$"; exec "$1"' -- "$probe")"
-  printf 'Executed %s with pid=%s and exit=0\n' "$probe" "$pid"
-  sleep 2
-  journalctl -b --since "$since" --no-pager -o cat |
-    grep -F "path=\"$probe\"" |
-    grep -E "(^|[[:space:]])pid=$pid([[:space:]]|$)" |
-    grep -E 'ipe_op=EXECUTE([[:space:]]|$)' |
-    grep -E 'enforcing=0([[:space:]]|$)' |
-    grep -E 'rule="[^"]*action=DENY"'
+  stop() { echo "Stop: $*; live attribution is unknown." >&2; exit 1; }
+  [[ -n ${boot:-} && $boot == "$(tr -d '-' </proc/sys/kernel/random/boot_id)" ]] || stop 'not the current boot'
+  read -rp 'Event timestamp including date and UTC: ' at
+  read -rp 'Event PID, digits only: ' pid
+  read -rp 'Event path without quotes (or ?): ' path
+  [[ $pid =~ ^[1-9][0-9]*$ ]] || stop 'invalid PID'
+  [[ $path == /* || $path == '?' ]] || stop 'expected an absolute path or ?'
+  [[ -n $at ]] || stop 'missing timestamp'
+  export LC_ALL=C TZ=UTC
+  event_s=$(date -d "$at" +%s) || stop 'invalid timestamp'
+  cd -- "/proc/$pid" || stop 'PID has exited'
+  start=$(ps -p "$pid" -o lstart=) || stop 'PID has exited'
+  start_s=$(date -d "$start" +%s) || stop 'cannot read process start'
+  (( start_s <= event_s )) || stop 'PID started after the event'
+
+  cg=$(cat cgroup) || stop 'process ended during lookup'
+  printf 'Control group: %s\n' "$cg"
+  uid=$(sed -nE 's/.*pod([0-9a-f]{8}([-_][0-9a-f]{4}){3}[-_][0-9a-f]{12}).*/\1/p' <<<"$cg" | tr '_' '-')
+  if [[ -n $uid ]]; then
+    find /var/log/pods -mindepth 1 -maxdepth 1 -type d -name "*_$uid" -printf '%f\n'
+  fi
+  if [[ $path != '?' ]]; then
+    stat -Lc 'device=%d inode=%i %n' -- "$path" "./root$path"
+    findmnt -T "$path" -o TARGET,SOURCE,FSTYPE
+    findmnt -N "$pid" -T "$path" -o TARGET,SOURCE,FSTYPE
+  fi
+  [[ . -ef /proc/$pid ]] || stop 'PID changed or exited; discard the live results'
 )
 ```
 
-The test should exit successfully and print a DENY record matching the
-executable's PID and path, with `enforcing=0`. If not, check policy state,
-other security controls, and audit logging.
+- **Workload:** `kubepods` identifies a pod; the directory name gives
+  `<namespace>_<pod-name>_<pod-uid>`. `system.slice/<name>.service` identifies
+  a host service. If no pod name matches, don't guess from the process name.
+- **File:** First match the process-view inode to the event's `ino` and check
+  that its mount fits `dev` (`overlay` is not the numeric device from `stat`).
+  Then compare device **and** inode in both views. If both match, the same
+  file is visible in both. If the file changed or PID reuse in the same second
+  cannot be ruled out (`ps` reports whole seconds), leave the origin unknown.
+
+</details>
+
+**If the PID is gone or the event is from an earlier boot**, use workload
+evidence saved at that time. The syscall's parent PID (`ppid`) can identify
+the launcher, not necessarily the file its child saw. Without that evidence,
+leave the origin unknown. To catch a **new** occurrence, run
+`journalctl -b --utc -f -n 0 --grep='ipe_op=.*action=DENY' -o verbose`
+in a second node shell and use the new event's own timestamp and PID.
 
 ### Signed `/usr` is a separate check
 
@@ -370,9 +470,10 @@ invalid required signatures can prevent boot even with `ipe=disabled`.
 | Audit tag set, no policy | Check that the image includes IPE, then check the UKI policy hash and loader errors. Tags do not install a policy. |
 | Policy loaded but inactive | Check the IMDS tag and boot ID. A missing tag, IMDS failure, unsupported mode, or pending restart can explain this. |
 | Loader stopped, but policy active | Normal for a boot-time service. Check the policy's `active` file and global `enforce` value. |
-| No events in kernel logs | Read the full journal, not just dmesg or `journalctl -k`. An auditd log file may not exist. |
+| Incident missing from the structured audit query | Search all journal transports for the same boot and window: `journalctl --boot="$boot" --utc --since="$since" --until="$until" --grep='ipe_op=.*action=DENY' --no-pager`. A kernel copy may lack `_AUDIT_ID`; don't infer the syscall outcome from its PID alone. To check whether logging works now, [generate a known audit event](testing.md#generate-a-known-ipe-audit-event). |
+| `path=? dev=? ino=?` | There is no backing file to match. Identify the workload by PID; [anonymous executable memory](https://docs.kernel.org/admin-guide/LSM/ipe.html#known-limitations) can produce this result. |
 | Audit active, containerd uses base config | Check profile-selection logs and the running config. A fallback does not enable the signed EROFS profile. |
-| `/usr` generates audit denials | Check whether the root is signed. Signed Btrfs also has a known IPE trust limitation. |
+| A `/usr/...` path appears in a denial | First [identify which filesystem the process saw](#did-the-denial-come-from-the-node-or-a-container). If it was the node's `/usr`, check whether the root is signed. Signed Btrfs also has a known IPE trust limitation. |
 | Node does not boot | Check boot logs for root-signature errors. Use the image's recovery or replacement procedure; turning off IPE does not bypass required root signatures. |
 | Drain stalls | Check PDBs, replacement pods, spare capacity, and local data. Do not force eviction. |
 
