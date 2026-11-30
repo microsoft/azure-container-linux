@@ -7,7 +7,7 @@
 Summary: Industry-standard container runtime
 Name: %{upstream_name}2
 Version: 2.3.7
-Release: 7%{?dist}
+Release: 8%{?dist}
 License: ASL 2.0
 Group: Tools/Container
 URL: https://www.containerd.io
@@ -114,6 +114,9 @@ fi
 %dir /opt/containerd/lib
 
 %changelog
+* Mon Nov 30 2026 Sean Dougherty <sdougherty@microsoft.com> - 2.3.7-8
+- Refresh label creation and failed-create regression coverage
+
 * Wed Nov 25 2026 Sean Dougherty <sdougherty@microsoft.com> - 2.3.7-7
 - Let explicit workload mount labels replace snapshotter fallback contexts
 
