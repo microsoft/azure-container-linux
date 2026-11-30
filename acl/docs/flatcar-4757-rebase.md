@@ -9,12 +9,23 @@ for this decision, from [ACL's current base][baseline] to the [latest Flatcar St
 
 | Stable version | What Flatcar added | Contains dm-verity-backed sysexts? |
 | --- | --- | --- |
-| [4459.2.4][4459-patch] - ACL uses this today | Included since [4459.2.0][4459]: <ul><li>Added OverlayBD for faster container image startup and Incus as an optional extension.</li><li>Signed NVIDIA and ZFS kernel modules so they work with Secure Boot.</li><li>Fixed an Azure setup issue where the Linux agent could overwrite SSH keys supplied by Ignition.</li></ul> | **No** |
-| [4593.2.5][4593-patch] - intermediate option | <ul><li>[4593.2.0][4593] split startup into two stages, roughly halving the space the kernel and startup files use on the boot partition.</li><li>New images got 1 GiB for boot, 2 GiB for each OS slot, and 1 GiB for platform tools.</li><li>Operators could download extensions from a private server.</li><li>[4593.2.3][4593-storage] added support for NVMe storage over TCP.</li></ul> | **No** |
-| **[4757.2.4][4757-patch] - recommended** | <ul><li>[4757.2.0][4757] shipped signed, dm-verity-backed extensions for OS and platform tools, including containerd and Azure tools.</li><li>Extensions load earlier so their services can start during boot.</li><li>Systemd supplies default settings in <code>/etc</code> while keeping local edits.</li><li>[4757.2.4][4757-patch] changed the SDK so callers pass build settings explicitly.</li></ul> | **Yes** |
+| [4459.2.4][4459-patch] - ACL uses this today | [4459.2.0][4459] introduced these changes unless noted: <ul><li><b>Containers:</b> Added optional OverlayBD and Incus extensions, and Podman support in the developer toolbox. Builders could choose settings per extension and build extensions for specific CPU architectures.</li><li><b>Drivers:</b> Signed NVIDIA and ZFS kernel modules for Secure Boot. This signed the drivers, not the extension images that carry them.</li><li><b>Boot and storage:</b> Compressed the kernel and early startup files with xz to save boot space. Enabled EROFS extended attributes and virtiofs, and fixed a race that could leave the root partition too small.</li><li><b>Azure and updates:</b> Fixed the Azure Linux agent overwriting SSH keys supplied by Ignition. Fixed OS updates unnecessarily removing and re-downloading required extensions.</li><li><b>Networking:</b> Added services to save and restore nftables firewall rules and stopped DHCP from configuring TUN/TAP interfaces by default.</li><li><b>Later patch:</b> [4459.2.1][4459-module-fix] fixed automatic loading of kernel modules from extensions at boot and added Nutanix images.</li></ul> | **No** |
+| [4593.2.5][4593-patch] - intermediate option | [4593.2.0][4593] introduced these changes unless noted: <ul><li><b>Boot:</b> A small first stage opens <code>/usr</code>, then loads the rest of the startup environment. Flatcar reported roughly half the previous space for the kernel and startup files on <code>/boot</code>.</li><li><b>Disk space:</b> New images got 1 GiB for boot, 2 GiB for each OS slot, and 1 GiB for platform files. Existing nodes did not need repartitioning to keep receiving updates.</li><li><b>Extensions:</b> Operators could use a private download server. Removing debug symbols made containerd, Incus, and OverlayBD extensions smaller. When OverlayBD is enabled at boot, its services now start automatically.</li><li><b>Access and provisioning:</b> Adopted OpenSSH defaults that enable post-quantum key exchange. Restored LDAP authentication through SSSD and fixed loading Ignition settings from the platform partition.</li><li><b>Networking and diagnostics:</b> Enabled netkit networking and ARM64 function tracing. [4593.2.3][4593-storage] added NVMe storage over TCP.</li></ul> | **No** |
+| **[4757.2.4][4757-patch] - recommended** | [4757.2.0][4757] introduced these changes unless noted: <ul><li><b>Extension integrity:</b> Shipped signed, dm-verity-backed EROFS images for Flatcar's OS and platform extensions, including containerd, Docker, and Azure tools. This supports stricter verification; it does not mean every user-supplied extension must be signed.</li><li><b>Boot and settings:</b> Extensions available during early boot can start services then; extensions on a separately mounted disk still load later. Systemd now supplies default <code>/etc</code> settings while preserving local edits.</li><li><b>Platforms:</b> Converted the remaining legacy platform packages to extensions and changed how the platform partition is mounted. Added Oracle Cloud images and dropped Rackspace and Equinix Metal images.</li><li><b>Hardware and containers:</b> Added EROFS tools for containerd, Intel Arc video-offload support, and a loadable AMD GPU driver. [4757.2.1][4757-tracing] enabled AMD64 kernel tracing with FPROBE.</li><li><b>Later fixes:</b> [4757.2.2][4757-arm-boot] fixed a possible ARM64 AWS boot hang with NVMe disks. [4757.2.3][4757-3] removed 49 email-only certificate authorities from the TLS trust bundle.</li><li><b>Latest patch:</b> [4757.2.4][4757-patch] ships Linux 6.12.118, containerd 2.3.5, and Docker Engine 28.4.0. SDK callers now pass build settings explicitly instead of loading shell environment files.</li></ul> | **Yes** |
 
 `4757.2.0` was the **first Stable release** to ship dm-verity-backed OS and
 platform extensions. `4757.2.4` is the **patch release we recommend for ACL**.
+
+**How we checked:** We reviewed all 16 Stable release notes in these ranges:
+`4459.2.0` through `4459.2.4`, `4593.2.0` through `4593.2.5`, and
+`4757.2.0` through `4757.2.4`. We matched the tags to the [4459][branch-4459], [4593][branch-4593],
+and [4757][branch-4757] release branches. The table highlights changes relevant
+to container hosts; it excludes nightly changes and does not list every security update.
+As a check on the Yes/No column, we inspected the published AMD64 containerd
+and Azure platform extensions: both were plain SquashFS in [4459.2.4][old-packages]
+and [4593.2.5][mid-artifacts]. Both had separate data, verity, and signature
+partitions in [4757.2.0][first-signed-artifacts] and [4757.2.4][new-packages].
+Those are Flatcar artifacts, not a test of ACL's RPM-built images.
 
 ## Recommendation
 
@@ -99,11 +110,19 @@ of RPM upgrades for ACL.
 [releases]: https://www.flatcar.org/releases/
 [4459-patch]: https://github.com/flatcar/scripts/releases/tag/stable-4459.2.4
 [4459]: https://github.com/flatcar/scripts/releases/tag/stable-4459.2.0
+[4459-module-fix]: https://github.com/flatcar/scripts/releases/tag/stable-4459.2.1
 [4593-patch]: https://github.com/flatcar/scripts/releases/tag/stable-4593.2.5
 [4593]: https://github.com/flatcar/scripts/releases/tag/stable-4593.2.0
 [4593-storage]: https://github.com/flatcar/scripts/releases/tag/stable-4593.2.3
 [4757-patch]: https://github.com/flatcar/scripts/releases/tag/stable-4757.2.4
 [4757]: https://github.com/flatcar/scripts/releases/tag/stable-4757.2.0
+[4757-tracing]: https://github.com/flatcar/scripts/releases/tag/stable-4757.2.1
+[4757-arm-boot]: https://github.com/flatcar/scripts/releases/tag/stable-4757.2.2
+[branch-4459]: https://github.com/flatcar/scripts/tree/flatcar-4459
+[branch-4593]: https://github.com/flatcar/scripts/tree/flatcar-4593
+[branch-4757]: https://github.com/flatcar/scripts/tree/flatcar-4757
+[mid-artifacts]: https://stable.release.flatcar-linux.net/amd64-usr/4593.2.5/
+[first-signed-artifacts]: https://stable.release.flatcar-linux.net/amd64-usr/4757.2.0/
 [signing]: https://github.com/flatcar/scripts/pull/3162
 [4757-3]: https://github.com/flatcar/scripts/releases/tag/stable-4757.2.3
 [integration]: https://github.com/microsoft/azure-container-linux/commit/3ca12b16d8f93f63b58a2f3c2d0fd9169ec003cb
