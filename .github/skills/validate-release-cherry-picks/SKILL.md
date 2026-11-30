@@ -158,7 +158,8 @@ If a prerequisite is missing, FAIL; if dependency or equivalence cannot be
 established, UNVERIFIED.
 
 For each main match, inspect commits through **both** its successful run
-revision and the freshly fetched `aclmain` tip. Include merged side branches.
+revision and the freshly fetched `aclmain` tip. Record that tip as the audited
+tip. Include merged side branches.
 Use `git log` and `git diff --name-status` to inventory the ranges, then read
 the actual patches and surrounding behavior. Search later commit messages
 and changed paths for the fix's identifiers, linked issue or PR, and related
@@ -166,8 +167,13 @@ service or feature names; inspect candidate patches in nearby code, related
 tests, and build wiring. Same-file edits are not necessarily related;
 different-file changes can be essential. Trace cross-repository dependencies
 when a later fix requires them rather than inferring safety from this
-repository alone. Re-fetch `aclmain` before reporting and recheck the run
-pin's reachability; if the history is incomplete, mark the audit UNVERIFIED.
+repository alone. Re-fetch `aclmain` before reporting. If its tip changed
+since the audit, repeat the follow-up audit through the new tip and recheck
+the run pin's reachability; do not report PASS based on the old audited
+range. If the run pin is no longer reachable, find another qualifying run
+and audit its revision too. Repeat the final tip check until it matches the
+audited tip; if the history is incomplete or the tip cannot be stabilized,
+mark the audit UNVERIFIED.
 
 For each materially related follow-up, check whether its effective change
 was supplied by the PR or recorded release target, including different-SHA
