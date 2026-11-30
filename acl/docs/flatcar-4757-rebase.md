@@ -1,5 +1,36 @@
 # Decision brief: which Flatcar release should ACL adopt?
 
+## What is available upstream?
+
+As of **30 November 2026**, [Flatcar lists four current release channels][channels].
+The table describes **stock Flatcar**, not what an ACL node gains by rebasing.
+The last column answers the specific integrity question: does Flatcar's release
+builder produce OS-dependent extension images with a dm-verity hash tree and a
+signed root hash? Signing a kernel module inside an extension is not the same thing.
+
+| Current channel and release | What it offers | Signed extension images? |
+| --- | --- | --- |
+| **[Stable 4757.2.4][4757-4]** (24 Nov) | Production channel. The [4757 line][4757] introduced signed OS and OEM extensions, mounted extensions earlier in boot, and moved `/etc` defaults to systemd configuration extensions. The `.2.4` patch changed how settings are passed into the SDK. Ships Linux 6.12.118 and containerd 2.3.5. | **Yes.** First Stable line with this format; no prerelease dependency needed. |
+| **[Beta 4865.1.0][beta]** (24 Nov) | Preview of a newer stack: Linux 6.18.64, systemd 261, containerd 2.3.5. Adds opt-in NVIDIA 580 driver extensions (open and proprietary) and PCIe precision time measurement for supported hardware. | **Yes.** Relevant for driver or kernel evaluation, not necessary to obtain signed extensions. |
+| **[Alpha 4890.0.0][alpha]** (24 Nov) | Linux 6.18.64 and systemd 261, with containerd 2.4.2. Notably [fixes SELinux labels][labels] on OS-dependent extensions and configuration extensions. Also adds Outscale cloud images. | **Yes.** The labeling fix is distinct from signing; it can be evaluated separately. |
+| **[LTS 4081.3.12][lts]** (29 Oct) | Maintenance line: Linux 6.6.160, systemd 255, containerd 1.7.21. This patch includes kernel security updates and removes 49 email-only certificate authorities from the system TLS trust bundle. | **No.** Its tagged builder writes plain SquashFS. It also predates ACL's 4459 base. |
+
+Two **historical Stable releases** explain the upgrade path. Neither is today's
+Stable channel head:
+
+| Historical release | What that Stable line brought | Signed extension images? |
+| --- | --- | --- |
+| [4459.2.4][4459-4] (ACL baseline) | The [4459 line][4459] added optional OverlayBD and Incus extensions and signed out-of-tree NVIDIA/ZFS kernel modules for Secure Boot. | **No.** The modules can be signed while the containing extension remains plain SquashFS. |
+| [4593.2.5][4593-5] (intermediate) | The [4593 line][4593] added a smaller two-stage boot image, larger boot/OS partitions, and support for private extension download servers. | **No.** These are boot and distribution changes, not extension integrity. |
+
+Channel versions and component versions were cross-checked against the
+[upstream channel index][channels]; each release links to its tagged notes.
+The signing distinction was also checked in `flatcar/scripts`' `build_sysext`
+at **each of the six tags**. The detailed tables below explain which upstream
+changes actually apply to ACL.
+
+## Recommendation for ACL
+
 **Recommendation (30 November 2026): choose [Flatcar Stable 4757.2.4][4757-4]
 as ACL's next image-builder baseline. Do not ship an intermediate 4593 rebase.**
 ACL is based on [Stable 4459.2.4][baseline-manifest]. The 4757 line is the first
@@ -112,6 +143,10 @@ Upstream sources: [full tag diff][upstream-diff], [4593 Stable changes][4593],
 [acl-before]: https://github.com/microsoft/azure-container-linux/commit/424dd38a021e5db60c8310556866380aa9a27329
 [acl-after]: https://github.com/microsoft/azure-container-linux/commit/1dbd1b6aa3a981acd9eb7520527dabb06299ab9d
 [baseline-manifest]: https://github.com/microsoft/azure-container-linux/blob/424dd38a021e5db60c8310556866380aa9a27329/sdk_container/.repo/manifests/version.txt
+[channels]: https://www.flatcar.org/releases/
+[lts]: https://github.com/flatcar/scripts/releases/tag/lts-4081.3.12
+[4459]: https://github.com/flatcar/scripts/releases/tag/stable-4459.2.0
+[4459-4]: https://github.com/flatcar/scripts/releases/tag/stable-4459.2.4
 [integration]: https://github.com/microsoft/azure-container-linux/commit/3ca12b16d8f93f63b58a2f3c2d0fd9169ec003cb
 [bootstrap-fix]: https://github.com/microsoft/azure-container-linux/commit/7ff0a8f414769452c427a75f4b5422a2449ef474
 [4593-5]: https://github.com/flatcar/scripts/releases/tag/stable-4593.2.5
