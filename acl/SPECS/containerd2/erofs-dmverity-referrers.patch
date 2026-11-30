@@ -2,7 +2,7 @@ Subject: [PATCH] erofs: integrate ACL dm-verity referrers
 
 Source: https://github.com/dallasd1/containerd
 Base: f2ffd5c12bd8e2bea360e268da054f27eb3612ea
-Tip: 8f10457eefd91853c0cde14f940beecf75bd539f
+Tip: 9ed04139ced9da9f80364f7e4289dffa6d8baaf7
 
 Diff from Base to Tip restricted to runtime paths, with the five existing
 EROFS test call sites adjusted for the updated mount helper signatures.
@@ -65,6 +65,72 @@ index 79b03da2dc525ca55fee81df57fa2444bfb67215..61b8e5a0a7025c799f2ced63f1d654ba
  		c.Snapshotter, err = client.resolveSnapshotterName(ctx, c.Snapshotter)
  		if err != nil {
  			return err
+diff --git a/core/images/usage/calculator.go b/core/images/usage/calculator.go
+index fd5493958a299c6e6056a802039fca9514bd8c1c..fa9d70617405e56220005c8f089d287b7d36856b 100644
+--- a/core/images/usage/calculator.go
++++ b/core/images/usage/calculator.go
+@@ -26,6 +26,7 @@ import (
+ 	"github.com/containerd/containerd/v2/core/snapshots"
+ 	"github.com/containerd/errdefs"
+ 	"github.com/containerd/platforms"
++	"github.com/opencontainers/go-digest"
+ 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
+ 
+ 	"golang.org/x/sync/semaphore"
+@@ -122,24 +123,39 @@ func CalculateImageUsage(ctx context.Context, i images.Image, provider content.I
+ 				}
+ 
+ 				if config.snapshots != nil {
+-					for k, v := range info.Labels {
+-						const prefix = "containerd.io/gc.ref.snapshot."
+-						if !strings.HasPrefix(k, prefix) {
+-							continue
++					labelSets := []map[string]string{info.Labels}
++					if referrer := info.Labels["containerd.io/gc.ref.content.dmverity"]; referrer != "" {
++						retained, err := provider.Info(ctx, digest.Digest(referrer))
++						if err != nil {
++							return nil, err
+ 						}
++						labelSets = append(labelSets, retained.Labels)
++					}
++					for _, labels := range labelSets {
++						for k, v := range labels {
++							const prefix = "containerd.io/gc.ref.snapshot."
++							if !strings.HasPrefix(k, prefix) {
++								continue
++							}
+ 
+-						sn := config.snapshots(k[len(prefix):])
+-						if sn == nil {
+-							continue
+-						}
++							// Snapshotter names can now be in the form of <snapshotter>/<snapshot>. For example, "erofs/dmverity".
++							snapshotterName := k[len(prefix):]
++							if separator := strings.IndexByte(snapshotterName, '/'); separator >= 0 {
++								snapshotterName = snapshotterName[:separator]
++							}
++							sn := config.snapshots(snapshotterName)
++							if sn == nil {
++								continue
++							}
+ 
+-						u, err := sn.Usage(ctx, v)
+-						if err != nil {
+-							if !errdefs.IsNotFound(err) && !errdefs.IsInvalidArgument(err) {
+-								return nil, err
++							u, err := sn.Usage(ctx, v)
++							if err != nil {
++								if !errdefs.IsNotFound(err) && !errdefs.IsInvalidArgument(err) {
++									return nil, err
++								}
++							} else {
++								usage += u.Size
+ 							}
+-						} else {
+-							usage += u.Size
+ 						}
+ 					}
+ 				}
 diff --git a/core/remotes/docker/referrers.go b/core/remotes/docker/referrers.go
 index 503f06d72c3ee5bf4a8d6b752a21a7982e20589f..7a21660b0b3c136d9d0dcff0b794b284302aacb3 100644
 --- a/core/remotes/docker/referrers.go
