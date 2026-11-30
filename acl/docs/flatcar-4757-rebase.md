@@ -7,20 +7,14 @@ software inside that image comes from Azure Linux packages (RPMs).
 As of **30 November 2026**, these are the three Stable versions that matter
 for this decision, from [ACL's current base][baseline] to the [latest Flatcar Stable release][releases].
 
-A **system extension** adds software, such as a container runtime or GPU driver,
-without changing the base OS. The feature ACL wants is protection for the
-*whole extension*: a signature identifies a trusted publisher, and dm-verity
-checks the contents as the system reads them.
-
-| Stable version | What Flatcar added | Does Flatcar protect the whole extension? |
+| Stable version | What Flatcar added | Contains dm-verity-backed sysexts? |
 | --- | --- | --- |
-| [4459.2.4][4459-patch] - ACL uses this today | [4459.2.0][4459] added optional OverlayBD and Incus extensions. It also signed NVIDIA and ZFS kernel modules so they could run with Secure Boot. | **No.** A signed driver inside an extension does not protect the rest of the extension. |
-| [4593.2.5][4593-patch] - intermediate option | [4593.2.0][4593] added a smaller boot image, larger OS partitions, and the option to download extensions from a private server. | **No.** These changes improve boot, storage, and downloads. They do not add extension signing. |
-| **[4757.2.4][4757-patch] - recommended** | [4757.2.0][4757] introduced signed extensions for OS components and platform tools, including containerd and Azure tools. It also loaded extensions earlier during boot. `4757.2.4` includes those features and later fixes. | **Yes, for Flatcar's OS and platform extensions.** `4757.2.0` was the first Stable release to ship this feature. |
+| [4459.2.4][4459-patch] - ACL uses this today | Included since [4459.2.0][4459]: <ul><li>Added OverlayBD for faster container image startup and Incus as an optional extension.</li><li>Signed NVIDIA and ZFS kernel modules so they work with Secure Boot.</li><li>Fixed an Azure setup issue where the Linux agent could overwrite SSH keys supplied by Ignition.</li></ul> | **No** |
+| [4593.2.5][4593-patch] - intermediate option | <ul><li>[4593.2.0][4593] split startup into two stages, roughly halving the space the kernel and startup files use on the boot partition.</li><li>New images got 1 GiB for boot, 2 GiB for each OS slot, and 1 GiB for platform tools.</li><li>Operators could download extensions from a private server.</li><li>[4593.2.3][4593-storage] added support for NVMe storage over TCP.</li></ul> | **No** |
+| **[4757.2.4][4757-patch] - recommended** | <ul><li>[4757.2.0][4757] shipped signed, dm-verity-backed extensions for OS and platform tools, including containerd and Azure tools.</li><li>Extensions load earlier so their services can start during boot.</li><li>Systemd supplies default settings in <code>/etc</code> while keeping local edits.</li><li>[4757.2.4][4757-patch] changed the SDK so callers pass build settings explicitly.</li></ul> | **Yes** |
 
-For example, `4757.2.0` is **when the feature first shipped**; `4757.2.4` is
-**the specific version we recommend using**. The table makes the same
-distinction for the two older versions.
+`4757.2.0` was the **first Stable release** to ship dm-verity-backed OS and
+platform extensions. `4757.2.4` is the **patch release we recommend for ACL**.
 
 ## Recommendation
 
@@ -107,6 +101,7 @@ of RPM upgrades for ACL.
 [4459]: https://github.com/flatcar/scripts/releases/tag/stable-4459.2.0
 [4593-patch]: https://github.com/flatcar/scripts/releases/tag/stable-4593.2.5
 [4593]: https://github.com/flatcar/scripts/releases/tag/stable-4593.2.0
+[4593-storage]: https://github.com/flatcar/scripts/releases/tag/stable-4593.2.3
 [4757-patch]: https://github.com/flatcar/scripts/releases/tag/stable-4757.2.4
 [4757]: https://github.com/flatcar/scripts/releases/tag/stable-4757.2.0
 [signing]: https://github.com/flatcar/scripts/pull/3162
