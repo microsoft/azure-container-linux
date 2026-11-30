@@ -42,7 +42,7 @@ them and check their contents with dm-verity as they are read.
 | --- | --- | --- |
 | Stay on `4459.2.4` | If signing is the only goal, adapt just that feature to ACL. | Avoids a full rebase but keeps the older build tools. ACL still needs to sign and test its extensions. |
 | Move first to `4593.2.5` | Useful as a checkpoint if we need to narrow down a boot problem. | Git reported conflicts at **8 paths**. Shipping this version would mean testing two upgrades without delivering signed extensions in the first. |
-| **Move directly to `4757.2.4`** | Refresh the build tools and use the first Stable implementation of signed extensions. | Git reported conflicts at **40 paths**. We have already resolved the rebase on a test branch. |
+| **Move directly to `4757.2.4`** | Refresh the build tools and use the first Stable implementation of signed extensions. | Git reported conflicts at **40 paths**. |
 
 ## How much work is left?
 
