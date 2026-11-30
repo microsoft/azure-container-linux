@@ -14,6 +14,10 @@ blobs and messages, including intermediate additions later removed. The skill
 specifies the text-only, size, mode, and credential gates. A first-party branch
 can run CI with privileges a fork PR does not have. If the review cannot be
 completed or the revision is unsafe, do not push it or run validation.
+Fork-controlled titles and branch names are data, not PowerShell source:
+pass them via variables, never pasted command strings. Validate branch names
+against the skill's safe character set and `git check-ref-format` before using
+them for a first-party branch.
 
 Pin the source PR's head SHA and ordered commit list. Present the findings and
 the proposed changes to the requester and obtain approval for **that exact
