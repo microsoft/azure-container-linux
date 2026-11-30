@@ -1,20 +1,65 @@
-# Flatcar 4459.2.4 to 4757.2.4: impact on ACL
+# Decision brief: which Flatcar release should ACL adopt?
 
-The rebase updates the tools that build an ACL image. It does not replace the
-Azure Linux RPMs inside that image with Flatcar packages. Most importantly,
-**Flatcar 4757 ships signed, dm-verity-backed system extensions; the ACL rebase
-candidate still produces plain SquashFS extensions.**
+**Recommendation (30 November 2026): choose [Flatcar Stable 4757.2.4][4757-4]
+as ACL's next image-builder baseline. Do not ship an intermediate 4593 rebase.**
+ACL is based on [Stable 4459.2.4][baseline-manifest]. The 4757 line is the first
+Stable line that ships signed, dm-verity-backed system extensions: optional
+OS components whose contents are checked as they are read. It gives ACL a
+released implementation to build on without taking a Beta or Alpha dependency.
 
-This comparison covers Flatcar Stable `4459.2.4` through `4757.2.4`, including
-the intermediate `4593` Stable line and point releases. It compares ACL
-[`424dd38a`][acl-before] with the rebased code at [`1dbd1b6aa3`][acl-after].
-The upstream tags differ on **4,154 paths** with renames counted as a deletion
-and an addition (`git diff --no-renames --name-only stable-4459.2.4 stable-4757.2.4`).
-Of those, **3,869 (93%)** are under `portage-stable` or `coreos-overlay`, the
-package-recipe trees used by Flatcar. They matter to the SDK but are not an ACL
-node package manifest.
+**What ACL gets:** a newer SDK, tools for assembling AMD64 and ARM64 images, and
+explicit handling of build and test settings. **What it does not get:** a new
+guest kernel, different boot layout, or signed ACL extensions just by rebasing.
+ACL installs Azure Linux RPMs, and its extension builder still produces plain
+SquashFS images. Treat **qualifying the new base** and **delivering signed ACL
+extensions** as two separate milestones.
 
-## Image construction, boot, and system extensions
+**Decision requested:** select 4757.2.4 as the engineering target, not as a
+release-ready image. If the *only* business requirement is extension integrity,
+the narrower alternative is to port signing to 4459.2.4. That avoids the
+broader rebase but leaves ACL on the older SDK and still requires signing and
+runtime validation.
+
+## Why this version?
+
+| Candidate | Measured overlap with ACL | Decision |
+| --- | ---: | --- |
+| [4593.2.5 Stable][4593-5] | 8 conflicting paths | Useful as a debugging checkpoint, not a shipping target. Its main changes are boot and disk layout, neither of which ACL adopts on its primary boot path. Its extensions are not signed. |
+| **[4757.2.4 Stable][4757-4]** | **40 conflicting paths** | **Best fit.** It includes the signed-extension format introduced in [4757.2.0][4757], has subsequent Stable fixes, and is the target on which we completed the ACL replay. |
+| [4865.1.0 Beta][beta] | 41 conflicting paths | An option for testing future upstream compatibility. It offers no necessary advantage for signed extensions over 4757 and adds prerelease qualification risk. |
+| [4890.0.0 Alpha][alpha] | 45 conflicting paths | Useful as a reference for its [extension SELinux labeling fix][labels], not a production base. Evaluate that fix separately if ACL shows the same problem. |
+
+These are **conflicting paths, not days or counts of broken features**. For
+each tag we applied the same net changes from ACL [`424dd38a`][acl-before] in a
+three-way Git comparison using `stable-4459.2.4` as the base.
+
+## How difficult is the rebase?
+
+**The Git work is feasible and has been done. Production qualification is the
+larger, unfinished part.** The actual replay onto 4757 stopped on **33 paths
+in the first ACL commit**, where support for Azure Linux RPMs was introduced.
+That is a different measurement from the 40 above; the counts are not additive.
+All **94 ACL commits** were subsequently replayed. The [integration commit][integration]
+preserves the original `aclmain` history and the resolved candidate's files.
+
+| Work | What the experiment established | What remains |
+| --- | --- | --- |
+| Reconcile the builders | Conflicts concentrated in shared code: disk layout, Azure boot configuration, SDK settings, and extension packaging. The candidate kept ACL's boot and RPM behavior instead of taking Flatcar's versions wholesale. | Review those choices as changes to a supported product, not just resolved Git conflicts. |
+| Build and boot ACL | Local checks covered the SDK/test interfaces and eight disk-layout combinations. The first integration build exposed an obsolete release-file link; the [fix][bootstrap-fix] let the next attempt reach SDK compilation. That attempt stopped fetching a curl source archive, before producing an ACL image. | Demonstrate a reproducible SDK build, an AMD64 and ARM64 image that boots on Azure, a working container runtime, and update and rollback from the old ACL image. **Boot has not been demonstrated by these runs.** |
+| Deliver signed ACL extensions | The upstream producer is present. The ACL RPM producer still selects SquashFS rather than the signed disk-image format. | Integrate ACL signer trust and prove that both an embedded extension and a separately delivered one reject tampering. This is additional work, not part of the completed Git replay. |
+
+**Planning judgment:** budget the production rebase as a multi-week integration
+and qualification effort, not a version bump. That is a planning allowance,
+not a measured delivery date. Re-estimate when the first candidate image boots;
+until then, build failures prevent us from measuring boot and upgrade risk.
+
+## Feature impact: image construction, boot, and extensions
+
+The tables below compare upstream Stable `4459.2.4` through `4757.2.4`
+(including 4593) against the ACL [before][acl-before] and [after][acl-after]
+source. The [upstream diff][upstream-diff] spans **4,154 paths** with renames
+counted as a deletion and an addition. **3,869 (93%)** are in Flatcar's package
+recipe trees, not a list of packages changed on ACL nodes.
 
 | Area | What changed in Flatcar Stable | What changes for ACL at the candidate revision |
 | --- | --- | --- |
@@ -30,7 +75,7 @@ node package manifest.
 | Private extension mirrors | `4593` added `flatcar.release_file_server_url` and `flatcar.dev_file_server_url` to redirect extension downloads to private servers. | **Not established for ACL.** These are Flatcar bootengine features. ACL uses packaged boot components and its own standalone-extension delivery path; the rebase alone does not prove that ACL honors these options. |
 | Secure Boot, signed `/usr`, and rollback | Upstream changed shim-signing configuration, development certificates, and test firmware handling. Extension signing introduced a separate trust path. | **Shared test tooling changed; ACL's trust design was retained.** ACL still uses its signed UKI, per-slot `/usr` verity metadata, optional root-hash signing, and Trident slot switching. A verified `/usr` does not authenticate a separately downloaded extension. Test an old-image-to-candidate update and rollback as well as fresh boot. |
 
-## Software and platform support
+## Feature impact: software and platform support
 
 Versions below describe **published Flatcar AMD64 images and extensions**, not
 the RPM versions in the candidate. Compare the [4459 artifacts][artifacts-old]
@@ -66,6 +111,13 @@ Upstream sources: [full tag diff][upstream-diff], [4593 Stable changes][4593],
 
 [acl-before]: https://github.com/microsoft/azure-container-linux/commit/424dd38a021e5db60c8310556866380aa9a27329
 [acl-after]: https://github.com/microsoft/azure-container-linux/commit/1dbd1b6aa3a981acd9eb7520527dabb06299ab9d
+[baseline-manifest]: https://github.com/microsoft/azure-container-linux/blob/424dd38a021e5db60c8310556866380aa9a27329/sdk_container/.repo/manifests/version.txt
+[integration]: https://github.com/microsoft/azure-container-linux/commit/3ca12b16d8f93f63b58a2f3c2d0fd9169ec003cb
+[bootstrap-fix]: https://github.com/microsoft/azure-container-linux/commit/7ff0a8f414769452c427a75f4b5422a2449ef474
+[4593-5]: https://github.com/flatcar/scripts/releases/tag/stable-4593.2.5
+[beta]: https://github.com/flatcar/scripts/releases/tag/beta-4865.1.0
+[alpha]: https://github.com/flatcar/scripts/releases/tag/alpha-4890.0.0
+[labels]: https://github.com/flatcar/scripts/pull/4385
 [manifest]: ../../sdk_container/.repo/manifests/version.txt
 [helpers]: ../../build_library/build_image_util.sh#L109-L125
 [sdk-wrapper]: ../../run_sdk_container
