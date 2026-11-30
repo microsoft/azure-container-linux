@@ -29,10 +29,14 @@ Those are Flatcar artifacts, not a test of ACL's RPM-built images.
 
 ## Recommendation
 
-**Move ACL directly to Flatcar Stable `4757.2.4`.** It gives ACL newer build
-tools and [Flatcar's implementation of signed extensions][signing]. **The rebase does not
-turn signing on for ACL.** ACL still packages its extensions as plain read-only
-filesystems. Changing that is a separate job.
+**Move ACL directly to Flatcar Stable `4757.2.4`.** This upgrades ACL's build
+tools. Flatcar uses those tools to [sign its own extensions][signing], but ACL
+builds its extensions separately from Azure Linux packages. After the rebase,
+ACL's containerd extension, for example, is still read-only and unsigned.
+Read-only means it cannot be edited while mounted; it does not prove who built it
+or whether it was changed before mounting. To get that protection, ACL must
+sign its own extensions and have ACL nodes verify the signature before loading
+them and check their contents with dm-verity as they are read.
 
 | Choice | Why choose it? | What we found |
 | --- | --- | --- |
