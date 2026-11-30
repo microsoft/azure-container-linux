@@ -79,8 +79,10 @@ and kernel command line.
 The signed file uses CMS/PKCS#7, which packages the policy and signature
 together. The signed UKI command line records the file's SHA-256 as
 `acl.ipe.policy_sha256=<hash>`. The loader checks this hash; the kernel
-separately checks the signature. Builds start with a test-signed policy.
-Production publishing replaces it and updates the hash in the UKI.
+separately checks the signature. IPE-capable builds start with a test-signed
+policy. For an `esrp` candidate, the production publisher replaces that policy
+with the production-signed credential and updates the hash in the UKI.
+It rejects `ephemeral` IPE bundles.
 See the [build guide](BUILD_RPM_IMAGE_README.md#phase-3-build-the-image) for
 builder and signing options.
 
@@ -151,7 +153,12 @@ sets:
 |---|---|---|
 | Container image snapshotter | `erofs` | Use EROFS for container layers |
 | `enable_dmverity_referrers` | `true` | Find the dm-verity metadata used to verify signed layers |
+| `ovl_mount_options` | `['context="system_u:object_r:container_file_t:s0"']` | Apply a fallback SELinux file label to the entire container mount, overriding individual file labels |
 | Diff plugin order | `["erofs", "walking"]` | Try the EROFS diff plugin before the general-purpose walking plugin |
+
+The mount label is not an IPE trust setting. It is a fallback for AKS with
+CRI SELinux labeling disabled, not an option to combine with a per-workload
+mount context supplied by CRI.
 
 After IPE is disabled and the node reboots, the drop-in is no longer installed.
 Containerd uses the base config directly, normally with `overlayfs` on AKS.
@@ -320,13 +327,12 @@ registry credentials:
 
 ```bash
 containerd --config /run/containerd/acl-config.toml config dump |
-  grep -E 'snapshotter =|enable_dmverity_referrers =|default ='
+  grep -E 'snapshotter =|enable_dmverity_referrers =|ovl_mount_options =|default ='
 ```
 
-Expect the container image snapshotter `erofs`,
-`enable_dmverity_referrers=true`, and diff plugin order `erofs`, `walking`.
-If these differ, check containerd logs for a profile fallback and verify
-workload health.
+Compare the values with the [profile table](#containerd-configuration-in-audit-mode),
+including the `container_file_t` mount context. If they differ, check the
+containerd logs for a profile fallback and verify workload health.
 
 ### Audit events
 
@@ -473,12 +479,9 @@ invalid required signatures can prevent boot even with `ipe=disabled`.
 | Incident missing from the structured audit query | Search all journal transports for the same boot and window: `journalctl --boot="$boot" --utc --since="$since" --until="$until" --grep='ipe_op=.*action=DENY' --no-pager`. A kernel copy may lack `_AUDIT_ID`; don't infer the syscall outcome from its PID alone. To check whether logging works now, [generate a known audit event](testing.md#generate-a-known-ipe-audit-event). |
 | `path=? dev=? ino=?` | There is no backing file to match. Identify the workload by PID; [anonymous executable memory](https://docs.kernel.org/admin-guide/LSM/ipe.html#known-limitations) can produce this result. |
 | Audit active, containerd uses base config | Check profile-selection logs and the running config. A fallback does not enable the signed EROFS profile. |
-| A `/usr/...` path appears in a denial | First [identify which filesystem the process saw](#did-the-denial-come-from-the-node-or-a-container). If it was the node's `/usr`, check whether the root is signed. Signed Btrfs also has a known IPE trust limitation. |
+| A `/usr/...` path appears in a denial | First [identify which filesystem the process saw](#did-the-denial-come-from-the-node-or-a-container). For a host file, `systemd-sysext status` lists active extensions. A signed base `/usr` does not cover files supplied by unsigned extensions. If the file is from the base image, [check the root signature](#signed-usr-is-a-separate-check). |
 | Node does not boot | Check boot logs for root-signature errors. Use the image's recovery or replacement procedure; turning off IPE does not bypass required root signatures. |
 | Drain stalls | Check PDBs, replacement pods, spare capacity, and local data. Do not force eviction. |
-
-The signed-Btrfs test skips the check for unexpected `/usr` denials. Passing
-that test does not resolve the known limitation. See [IPE testing](testing.md#ipe-tests).
 
 These checks cover audit mode, not enforcing mode, signed-container
 verification, or OS updates and rollback. Do not edit signed policy or UKI

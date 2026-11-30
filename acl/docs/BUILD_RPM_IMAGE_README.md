@@ -191,15 +191,26 @@ Use `ephemeral` for dev/test or `esrp` for later production signing by
 ./acl/build_rpm_image.sh --rebuild --ipe-mode=audit --ipe-signing-mode=esrp
 ```
 
-The optional `${BUILD_DIR}/ipe-signing-mode` marker records `ephemeral` or
-`esrp`; an absent marker means the build has no IPE assets. ESRP candidates
-also stage the plaintext policy for downstream signing. The marker describes
-the artifact, not policy activation: runtime mode is selected through the
-node's IMDS profile and is not persisted as image metadata.
+The `${BUILD_DIR}/ipe-signing-mode` marker records `ephemeral` or `esrp` for
+an IPE-capable artifact. A disabled build has neither a marker nor policy
+assets. Conversion rejects policy assets without a marker; a missing marker
+alone is not proof that IPE was disabled. ESRP candidates also stage the
+plaintext policy for downstream signing.
 
-The build tool defaults to IPE disabled. On Azure, set the VM tag
-`acl-node-security-profile=ipe=audit` to log would-deny events without blocking
-execution. Policy-load failures are logged and leave IPE inactive without
+The standalone builder and the shared GitHub PR template default to IPE
+disabled and an unsigned `/usr`. Pipeline entrypoints override those defaults
+for stock Azure UKI builds:
+
+| Entrypoint | Build defaults |
+|---|---|
+| [ACL GitHub PR validation](../../.pipelines/github-pr-validation.yml), Dev, and Official | Audit-capable image, signed `/usr`, `ephemeral` IPE signing |
+| Prod and Prod Nightly (AMD64 and ARM64) | Audit-capable image, signed `/usr`, `esrp` IPE signing |
+| Official with `effectiveRpmSource=prod-pipeline` **and** `applyPreviewTag=true` | Forces IPE disabled and `/usr` root-hash signing off |
+
+These are **build settings**, not the running node's mode. On an IPE-capable
+Azure image, set the VM tag `acl-node-security-profile=ipe=audit` before boot
+to log would-deny events without blocking execution.
+Policy-load failures are logged and leave IPE inactive without
 blocking boot. `enforcing` is unsupported; QEMU runtime testing requires
 `--ipe-mode=disabled`. See the [IPE operator guide](ipe.md) for policy trust,
 credential locations, boot-time activation, safe mode changes, and verification,
