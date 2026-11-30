@@ -1,20 +1,20 @@
-# Which Flatcar Stable release should Azure Container Linux use?
+# Flatcar Stable releases: features, compatibility, and impact on Azure Container Linux
 
 ## What does each Stable release offer?
 
 Azure Container Linux (ACL) uses Flatcar's tools to build its OS image. The
 software inside that image comes from Azure Linux packages (RPMs).
-As of **30 November 2026**, these are the three Stable versions that matter
-for this decision, from [ACL's current base][baseline] to the [latest Flatcar Stable release][releases].
+This comparison covers three Stable versions, from [ACL's current base][baseline]
+to the [latest Flatcar Stable release][releases] as of **30 November 2026**.
 
 | Stable version | What Flatcar added | Contains dm-verity-backed sysexts? |
 | --- | --- | --- |
 | [4459.2.4][4459-patch] - ACL uses this today | [4459.2.0][4459] introduced these changes unless noted: <ul><li><b>Containers:</b> Added optional OverlayBD and Incus extensions, and Podman support in the developer toolbox. Builders could choose settings per extension and build extensions for specific CPU architectures.</li><li><b>Drivers:</b> Signed NVIDIA and ZFS kernel modules for Secure Boot. This signed the drivers, not the extension images that carry them.</li><li><b>Boot and storage:</b> Compressed the kernel and early startup files with xz to save boot space. Enabled EROFS extended attributes and virtiofs, and fixed a race that could leave the root partition too small.</li><li><b>Azure and updates:</b> Fixed the Azure Linux agent overwriting SSH keys supplied by Ignition. Fixed OS updates unnecessarily removing and re-downloading required extensions.</li><li><b>Networking:</b> Added services to save and restore nftables firewall rules and stopped DHCP from configuring TUN/TAP interfaces by default.</li><li><b>Later patch:</b> [4459.2.1][4459-module-fix] fixed automatic loading of kernel modules from extensions at boot and added Nutanix images.</li></ul> | **No** |
 | [4593.2.5][4593-patch] - intermediate option | [4593.2.0][4593] introduced these changes unless noted: <ul><li><b>Boot:</b> A small first stage opens <code>/usr</code>, then loads the rest of the startup environment. Flatcar reported roughly half the previous space for the kernel and startup files on <code>/boot</code>.</li><li><b>Disk space:</b> New images got 1 GiB for boot, 2 GiB for each OS slot, and 1 GiB for platform files. Existing nodes did not need repartitioning to keep receiving updates.</li><li><b>Extensions:</b> Operators could use a private download server. Removing debug symbols made containerd, Incus, and OverlayBD extensions smaller. When OverlayBD is enabled at boot, its services now start automatically.</li><li><b>Access and provisioning:</b> Adopted OpenSSH defaults that enable post-quantum key exchange. Restored LDAP authentication through SSSD and fixed loading Ignition settings from the platform partition.</li><li><b>Networking and diagnostics:</b> Enabled netkit networking and ARM64 function tracing. [4593.2.3][4593-storage] added NVMe storage over TCP.</li></ul> | **No** |
-| **[4757.2.4][4757-patch] - recommended** | [4757.2.0][4757] introduced these changes unless noted: <ul><li><b>Extension integrity:</b> Shipped signed, dm-verity-backed EROFS images for Flatcar's OS and platform extensions, including containerd, Docker, and Azure tools. This supports stricter verification; it does not mean every user-supplied extension must be signed.</li><li><b>Boot and settings:</b> Extensions available during early boot can start services then; extensions on a separately mounted disk still load later. Systemd now supplies default <code>/etc</code> settings while preserving local edits.</li><li><b>Platforms:</b> Converted the remaining legacy platform packages to extensions and changed how the platform partition is mounted. Added Oracle Cloud images and dropped Rackspace and Equinix Metal images.</li><li><b>Hardware and containers:</b> Added EROFS tools for containerd, Intel Arc video-offload support, and a loadable AMD GPU driver. [4757.2.1][4757-tracing] enabled AMD64 kernel tracing with FPROBE.</li><li><b>Later fixes:</b> [4757.2.2][4757-arm-boot] fixed a possible ARM64 AWS boot hang with NVMe disks. [4757.2.3][4757-3] removed 49 email-only certificate authorities from the TLS trust bundle.</li><li><b>Latest patch:</b> [4757.2.4][4757-patch] ships Linux 6.12.118, containerd 2.3.5, and Docker Engine 28.4.0. SDK callers now pass build settings explicitly instead of loading shell environment files.</li></ul> | **Yes** |
+| [4757.2.4][4757-patch] - latest Stable as of 30 Nov 2026 | [4757.2.0][4757] introduced these changes unless noted: <ul><li><b>Extension integrity:</b> Shipped signed, dm-verity-backed EROFS images for Flatcar's OS and platform extensions, including containerd, Docker, and Azure tools. This supports stricter verification; it does not mean every user-supplied extension must be signed.</li><li><b>Boot and settings:</b> Extensions available during early boot can start services then; extensions on a separately mounted disk still load later. Systemd now supplies default <code>/etc</code> settings while preserving local edits.</li><li><b>Platforms:</b> Converted the remaining legacy platform packages to extensions and changed how the platform partition is mounted. Added Oracle Cloud images and dropped Rackspace and Equinix Metal images.</li><li><b>Hardware and containers:</b> Added EROFS tools for containerd, Intel Arc video-offload support, and a loadable AMD GPU driver. [4757.2.1][4757-tracing] enabled AMD64 kernel tracing with FPROBE.</li><li><b>Later fixes:</b> [4757.2.2][4757-arm-boot] fixed a possible ARM64 AWS boot hang with NVMe disks. [4757.2.3][4757-3] removed 49 email-only certificate authorities from the TLS trust bundle.</li><li><b>Latest patch:</b> [4757.2.4][4757-patch] ships Linux 6.12.118, containerd 2.3.5, and Docker Engine 28.4.0. SDK callers now pass build settings explicitly instead of loading shell environment files.</li></ul> | **Yes** |
 
 `4757.2.0` was the **first Stable release** to ship dm-verity-backed OS and
-platform extensions. `4757.2.4` is the **patch release we recommend for ACL**.
+platform extensions. `4757.2.4` is the version used in the ACL rebase experiment.
 
 **How we checked:** We reviewed all 16 Stable release notes in these ranges:
 `4459.2.0` through `4459.2.4`, `4593.2.0` through `4593.2.5`, and
@@ -65,20 +65,16 @@ a new guest systemd.
 | What the guest must do | Does Azure Linux 3 need systemd 260? |
 | --- | --- |
 | Read a signed extension | **No, based on the source.** [Systemd 255 understands the signed partition format][v255-ddi] and [can verify its signature][v255-verify]. The Azure Linux RPMs ship `systemd-sysext` and `systemd-dissect`. Both baseline kernel RPMs include the EROFS and dm-verity modules and enable root-hash signature verification. This is evidence of capability, **not** a successful mount on ACL. |
-| Reject an unsigned or untrusted extension | **Not a version upgrade; a trust and policy decision.** The [default policy in 255][v255-policy] allows unsigned images. ACL needs a trusted signer, a signed-only policy where required, and a negative test. If the kernel integrity policy (IPE) must recognize the signature, prove **kernel** verification; userspace verification alone is not enough. |
-| Use Flatcar's new writable `/etc` and early-boot extension handling | **Do not copy this unchanged onto 255.** The mutable mode used for `/etc` [arrived in systemd 256][mutable], and the later boot flow assumes newer behavior. The [ACL rebase keeps its existing `/etc` setup][etc-builder] and [does not enable the early sysext service][dracut-config]. The signed-extension format does not require adopting either change. |
+| Reject an unsigned or untrusted extension | The [default policy in 255][v255-policy] allows unsigned images. Requiring a signature needs a trusted signer and a signed-only policy. Userspace verification alone does not satisfy the kernel integrity policy's (IPE) signed-verity check. |
+| Use Flatcar's new writable `/etc` and early-boot extension handling | The mutable mode used for `/etc` [arrived in systemd 256][mutable]; it is not in upstream 255. The [ACL rebase keeps its existing `/etc` setup][etc-builder] and [does not enable the early sysext service][dracut-config]. The signed-extension format does not require either change. |
 
-One compatibility issue to test on **either** base is filesystem compression.
-ACL currently uses zstd with **SquashFS**. That does not imply its 6.6 kernel
-can read zstd-compressed **EROFS**. Start with uncompressed EROFS or LZ4,
-select the correct architecture when building the extension, and verify an
-actual mount on AMD64 and ARM64. Use ACL's OS identity and version in the
-extension metadata; don't use Flatcar's prebuilt binaries as a substitute.
+ACL currently uses zstd with **SquashFS**. That does not establish that its
+6.6 kernel can read zstd-compressed **EROFS**. The baseline package checks did
+not include mounting a signed ACL extension on either architecture.
 
-## Recommendation
+## Rebase options and observed conflicts
 
-**Move ACL directly to Flatcar Stable `4757.2.4`.** This upgrades ACL's build
-tools. Flatcar uses those tools to [sign its own extensions][signing], but ACL
+Flatcar `4757.2.4` uses its build tools to [sign its own extensions][signing], but ACL
 builds its extensions separately from Azure Linux packages. After the rebase,
 ACL's containerd extension, for example, is still read-only and unsigned.
 Read-only means it cannot be edited while mounted; it does not prove who built it
@@ -86,14 +82,13 @@ or whether it was changed before mounting. To get that protection, ACL must
 sign its own extensions and have ACL nodes verify the signature before loading
 them and check their contents with dm-verity as they are read.
 
-| Choice | Why choose it? | What we found |
+| Option | Scope | Observed result |
 | --- | --- | --- |
-| Stay on `4459.2.4` | If signing is the only goal, adapt just that feature to ACL. | Avoids a full rebase but keeps the older build tools. ACL still needs to sign and test its extensions. |
-| Move to `4593.2.5` and backport signing | A smaller base change if the team wants some SDK updates but cannot take the full `4757.2.4` rebase now. | Git reported conflicts at **8 paths** for the base change, before adding signing. ACL would own and test the backport. The guest would still use systemd 255. |
-| **Move directly to `4757.2.4`** | Refresh the build tools and use the first Stable implementation of signed extensions. | Git reported conflicts at **40 paths**. |
+| Keep `4459.2.4` | Retain the current SDK. Adding signed extensions would be a separate backport. | No base rebase. ACL's existing extension builder produces unsigned SquashFS images. |
+| Rebase to `4593.2.5` and backport signing | Update the SDK and adapt the later signing changes to ACL. | Git reported conflicts at **8 paths** for the base change, before adding signing. The guest would still use systemd 255. |
+| Rebase to `4757.2.4` | Update the SDK to a version that includes Flatcar's signing code. | Git reported conflicts at **40 paths**. The ACL RPM build still produces unsigned extensions. |
 
-**Would a cherry-pick onto 4593 be easier?** The base rebase is smaller, but
-the feature is not one safe cherry-pick. Flatcar 4593's history already
+**What did the 4593 backport test show?** Flatcar 4593's history already
 contains the [original signing change][signing] **and its [revert][signing-revert]**:
 production builds lost the temporary signing key between building the OS image
 and building its platform extension. The [replacement that shipped][signing-final]
@@ -102,29 +97,19 @@ ACL also builds standalone extensions separately; their signing and trust
 must work across build steps and OS updates.
 
 In a Git-only test, the replacement changes applied cleanly to **stock**
-4593.2.5. That was not the result for **ACL**: four important files merged
+4593.2.5. That was not the result for **ACL**: four build files merged
 cleanly for the move from 4459 to 4593, but **all four needed manual changes**
 when we then applied the signing changes. They build the extension, embed it
 in the OS image, or add it to the VM image. This test did not compile or boot
-a 4593-based ACL image. Choose this option to limit the scope of the base
-refresh, not because it removes the systemd or signing work.
-
-**Decision rule:** for a supported base refresh, continue with `4757.2.4`
-and keep Azure Linux's systemd 255. For a deliberately narrower refresh
-focused on signed extensions, `4593.2.5` plus the corrected backport is a
-credible alternative. Its SDK already ships `erofs-utils` and `cryptsetup`,
-but verify that `systemd-repart` itself was built with cryptsetup support;
-the 4757 SDK profile explicitly requests it. If no base refresh is needed,
-consider porting directly to `4459.2.4` rather than funding an intermediate
-release. Before committing to any signing schedule, test one embedded and one
-separately built extension with the current ACL guest. That test answers more
-than matching systemd version numbers.
+a 4593-based ACL image. Its SDK ships `erofs-utils` and `cryptsetup`; the
+test did not establish whether `systemd-repart` in that SDK was built with
+cryptsetup support. The 4757 SDK profile explicitly requests it.
 
 ## How much work is left?
 
 **The code rebase is done. We have not yet shown that the new ACL image boots.**
-We reapplied all **94 ACL commits** to `4757.2.4`. The difficult choices were
-in code that both projects had changed: the disk layout, Azure boot settings,
+We reapplied all **94 ACL commits** to `4757.2.4`. Conflicts affected code
+that both projects had changed: the disk layout, Azure boot settings,
 build tools, and how extensions are packaged. The [integration branch commit][integration]
 keeps ACL's original Git history.
 
@@ -140,12 +125,10 @@ The first integration build stopped at an obsolete file link. After we
 downloading curl. Neither build produced an OS image. That is a **build
 failure**, not an observed boot failure.
 
-**Allow several weeks to get the rebase ready for production.** This is a
-planning estimate, not a delivery date. Revisit it after the first image boots.
-There are two separate milestones:
+Two results remain unverified:
 
-1. **Show that ACL works on the new base.** Repeat the build, boot on AMD64 and ARM64 in Azure, run a container, and check Azure setup and GPU extensions. Upgrade from the old ACL image, then roll back and confirm that local settings survive.
-2. **Show that ACL extensions are protected.** Sign one built-in extension and one downloaded extension. Confirm that ACL reads both through dm-verity, rejects an untrusted signer, and refuses to read damaged data. If ACL's kernel integrity policy (IPE) must also trust an extension, test that separately.
+1. **Rebased ACL image:** The reported runs did not reach Azure boot on AMD64 or ARM64, container and GPU operation, or upgrade and rollback with local settings intact.
+2. **Signed ACL extensions:** The reported runs did not demonstrate a live dm-verity mount for a built-in or downloaded ACL extension, rejection of an untrusted signer or damaged data, or kernel IPE verification.
 
 ## Details: what changes for ACL?
 
@@ -163,10 +146,10 @@ the rebase. They describe what the code does, not what has passed in production.
 | AMD64 and ARM64 builds | New helpers run commands for the target processor, using QEMU to emulate it when needed. | ACL [uses these helpers][helpers] to set up shared libraries and language files. An AMD64 build does not test the ARM64 path. |
 | Build and test settings | In `4757.2.4`, callers pass selected settings to the SDK container rather than loading `.env` and `.sdkenv` as shell scripts. | ACL's [build wrapper][sdk-wrapper] and [test settings list][test-env] changed. This affects CI, not a running node. |
 | Disk space | `4593.2.0` increased the boot partition from 128 MiB to 1 GiB, each OS slot from 1 to 2 GiB, and the platform partition from 128 MiB to 1 GiB. | ACL picks this up in the [generic layout][generic-layout], **not its usual Azure image**. The [Azure boot layout][uki-layout] still has 192 MiB for boot, 1 GiB per OS slot, and 128 MiB for platform files. |
-| Boot image size | `4593.2.0` split startup into two stages. Flatcar reported that the kernel and startup files on the boot partition took about half as much space. | ACL's [builder][initrd-report] keeps its single-stage unified kernel image (UKI). Do not count Flatcar's space saving as an ACL benefit. |
+| Boot image size | `4593.2.0` split startup into two stages. Flatcar reported that the kernel and startup files on the boot partition took about half as much space. | ACL's [builder][initrd-report] keeps its single-stage unified kernel image (UKI). Flatcar's measurement does not describe ACL. |
 | Extension signing | `4757.2.0` replaced plain SquashFS extension files with disk images containing the software, a tree of hashes used to check it, and a signature for the top hash. | The [builder has both options][sysext-builder]. Flatcar uses the signed format; ACL's RPM build still uses SquashFS for containerd, Azure tools, and GPU extensions. |
 | When extensions load | `4757.2.0` made extensions available earlier so their services can start during boot. | ACL's [early boot settings][dracut-config] do not enable extension loading there. Loading an extension earlier and verifying its contents are separate choices. |
-| Settings across updates | `4757.2.0` uses systemd configuration extensions to supply `/etc` defaults while keeping local edits. | ACL [keeps its existing approach][etc-builder]: defaults come from `/usr/share/distro/etc`, and local edits stay on writable storage. These edits must survive both an upgrade and a rollback. |
+| Settings across updates | `4757.2.0` uses systemd configuration extensions to supply `/etc` defaults while keeping local edits. | ACL [keeps its existing approach][etc-builder]: defaults come from `/usr/share/distro/etc`, and local edits stay on writable storage. The reported runs did not test persistence across an upgrade and rollback. |
 | Azure setup | `4757.2.0` moved platform settings, built signed platform extensions ahead of time, and changed how the platform partition is mounted. | ACL uses the new location but keeps its [Azure-specific build and boot steps][oem-builder]. Booting in QEMU alone does not test Azure setup. |
 | Private downloads | `4593.2.0` let operators choose private servers for Flatcar extension downloads. | ACL delivers standalone extensions differently. We have not shown that ACL honors Flatcar's server settings. |
 | Boot trust and rollback | Flatcar updated Secure Boot signing and test firmware. Signing extensions adds a separate check. | ACL keeps its signed boot image and its existing way to verify `/usr` and switch between two OS slots. Trusting `/usr` does **not** authenticate a separately downloaded extension. |
@@ -179,12 +162,12 @@ of RPM upgrades for ACL.
 
 | Area | What changed in Flatcar | What it means for ACL |
 | --- | --- | --- |
-| Kernel, networking, and storage | Linux `6.12.74` to `6.12.118`. Updates included netkit networking, ARM64 function tracing, NVMe/TCP storage, and AMD64 tracing with `FPROBE`. | ACL uses an Azure Linux kernel. Check its configuration and installed modules before claiming any of these features. |
-| Startup and provisioning | systemd `256.9` to `260.4`, dracut `106` to `110`, and Ignition `2.22.0` to `2.24.0`. Flatcar fixed how Ignition loads platform settings and allocates new partitions. | The build scripts changed, but ACL still gets these programs from RPMs. Test first boot rather than assuming the same fixes shipped. |
+| Kernel, networking, and storage | Linux `6.12.74` to `6.12.118`. Updates included netkit networking, ARM64 function tracing, NVMe/TCP storage, and AMD64 tracing with `FPROBE`. | ACL uses an Azure Linux kernel. Its configuration and installed modules determine which features are available. |
+| Startup and provisioning | systemd `256.9` to `260.4`, dracut `106` to `110`, and Ignition `2.22.0` to `2.24.0`. Flatcar fixed how Ignition loads platform settings and allocates new partitions. | The build scripts changed, but ACL still gets these programs from RPMs. The Flatcar fixes do not establish ACL's first-boot behavior. |
 | Containers | containerd `2.0.7` to `2.3.5`, runc `1.3.3` to `1.4.3`, and Docker Engine `28.0.4` to `28.4.0`. | ACL keeps its own containerd package and [extension settings][extensions]. It already included EROFS tools for container layers; those tools do not sign the extension. |
 | SSH and TLS | OpenSSH `10.2p1` to `10.4p1` and OpenSSL `3.4.4` to `3.5.9`. Flatcar adopted SSH defaults that support post-quantum key exchange. [`4757.2.3`][4757-3] removed 49 email-only certificate authorities from its TLS trust bundle. | ACL's RPMs, SSH settings, and certificates determine its behavior. Flatcar's release notes do not establish which security fixes ACL has. |
-| GPUs | Flatcar added Intel Arc hardware-offload support, built the AMD GPU driver as a module, and enabled `/dev/kfd` on AMD64. | ACL uses its Azure Linux kernel and NVIDIA driver packages. Test that existing GPU extensions still work; the rebase does not add these drivers to ACL. |
-| Other platforms | Flatcar added Oracle Cloud images, updated VirtualBox and Vagrant, and dropped Rackspace and Equinix Metal. ARM64 QEMU gained console diagnostics. | The shared tools for creating VM images changed. Test Azure and QEMU images; this does not change which platforms ACL supports. |
+| GPUs | Flatcar added Intel Arc hardware-offload support, built the AMD GPU driver as a module, and enabled `/dev/kfd` on AMD64. | ACL uses its Azure Linux kernel and NVIDIA driver packages. The rebase did not add Flatcar's drivers to ACL. |
+| Other platforms | Flatcar added Oracle Cloud images, updated VirtualBox and Vagrant, and dropped Rackspace and Equinix Metal. ARM64 QEMU gained console diagnostics. | The shared tools for creating VM images changed. ACL's supported platforms did not change. |
 
 [baseline]: https://github.com/microsoft/azure-container-linux/blob/424dd38a021e5db60c8310556866380aa9a27329/sdk_container/.repo/manifests/version.txt
 [releases]: https://www.flatcar.org/releases/
