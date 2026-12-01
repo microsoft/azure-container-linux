@@ -124,16 +124,14 @@ assert_console_script_timeouts() (
 
     local selinux_script="${SCRIPT_DIR}/tests/run-selinux-avc-test.sh"
     run_scripts_via_console acl "${selinux_script}"
-    # Three 300s pulls with 45s backoff, three 120s startup operations,
-    # 30 inspect/sleep cycles, two final reads, and four cleanup operations.
-    local selinux_budget=$((3 * 300 + 15 + 30 + 3 * 120 + 30 * (120 + 1) + 2 * 120 + 4 * 120))
-    if ((console_timeout < selinux_budget)); then
-        printf 'FAIL: SELinux script timeout %s is below its %s-second budget\n' \
-            "${console_timeout}" "${selinux_budget}" >&2
+    # Allow headroom above the observed 78s ARM64 run, but fail a stalled probe promptly.
+    if ((console_timeout < 120 || console_timeout > 300)); then
+        printf 'FAIL: SELinux script timeout %s is outside the 120-300s range\n' \
+            "${console_timeout}" >&2
         return 1
     fi
     [[ "${SCRIPT_RESULTS_STATUS[*]}" == "0 0" ]]
-    printf 'PASS: QEMU SELinux script timeout covers CRI retries, polling, and cleanup\n'
+    printf 'PASS: QEMU SELinux script timeout allows ARM64 startup without masking stalls\n'
 
     run_scripts_via_console acl "${SCRIPT_DIR}/tests/run-systemd-health-test.sh"
     [[ "${console_timeout}" == 60 ]]
