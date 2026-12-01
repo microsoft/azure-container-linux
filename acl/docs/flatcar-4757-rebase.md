@@ -21,23 +21,10 @@ ACL runs `255-37`.
 | [4757.2.4][4757-patch] - latest Stable as of 30 Nov 2026 | systemd 260.4<br>Kernel 6.12.118<br>Ignition 2.24.0<br>dracut 110 | containerd 2.3.5<br>runc 1.4.3<br>Docker Engine 28.4.0<br>Docker CLI 29.1.3 | [4757.2.0][4757] introduced these changes unless noted: <ul><li><b>Extension integrity:</b> Shipped signed, dm-verity-backed EROFS images for Flatcar's OS and platform extensions, including containerd, Docker, and Azure tools. This supports stricter verification; it does not mean every user-supplied extension must be signed.</li><li><b>Boot and settings:</b> Extensions available during early boot can start services then; extensions on a separately mounted disk still load later. Systemd now supplies default <code>/etc</code> settings while keeping local edits.</li><li><b>Platforms:</b> Converted the remaining legacy platform packages to extensions and changed how the platform partition is mounted. Added Oracle Cloud images and dropped Rackspace and Equinix Metal images.</li><li><b>Hardware and containers:</b> Added EROFS tools for containerd, Intel Arc video-offload support, and a loadable AMD GPU driver. [4757.2.1][4757-tracing] enabled AMD64 kernel tracing with FPROBE.</li><li><b>Later fixes:</b> [4757.2.2][4757-arm-boot] fixed a possible ARM64 AWS boot hang with NVMe disks. [4757.2.3][4757-3] removed 49 email-only certificate authorities from the TLS trust bundle.</li><li><b>Latest patch:</b> [4757.2.4][4757-patch] changed how SDK callers pass build settings: settings are now passed explicitly instead of loaded from shell environment files.</li></ul> | **Yes** |
 | **ACL (Azure Linux 3)** | systemd 255-37<br>Kernel 6.6.162.1<br>Ignition 2.22.0<br>dracut 102 | containerd 2.3.7-3 (ACL build)<br>runc 1.4.4<br>Docker Engine 25.0.18-2 (optional)<br>Docker CLI 25.0.7 (optional) | ACL uses the standard Azure Linux kernel, embeds [its own containerd build][acl-containerd], and ships Docker as an optional extension. | **No** |
 
-Two RPM build numbers differed in the [Azure Linux 3 repository][azl-packages]
-on 30 November: containerd was `2.3.7-1` and Docker Engine (`moby-engine`)
-was `25.0.18-3`. The row uses the versions in the ACL image, not those later repository values.
-
-`4757.2.0` was the **first Stable release** to ship dm-verity-backed OS and
-platform extensions. `4757.2.4` is the version used in the ACL rebase experiment.
-
-**How we checked:** We reviewed all 16 Stable release notes in these ranges:
-`4459.2.0` through `4459.2.4`, `4593.2.0` through `4593.2.5`, and
-`4757.2.0` through `4757.2.4`. We matched the tags to the [4459][branch-4459], [4593][branch-4593],
-and [4757][branch-4757] release branches. The table covers published Stable releases only.
-It highlights changes relevant to container hosts rather than listing every security update.
-As a check on the Yes/No column, we inspected the published AMD64 containerd
-and Azure platform extensions: both were plain SquashFS in [4459.2.4][old-packages]
-and [4593.2.5][mid-artifacts]. Both had separate data, verity, and signature
-partitions in [4757.2.0][first-signed-artifacts] and [4757.2.4][new-packages].
-Those are Flatcar artifacts, not a test of ACL's RPM-built images.
+**How we checked:** We used [Flatcar's published Stable release notes][releases]
+and inspected its AMD64 containerd and Azure extensions. Both used plain SquashFS in
+[4459.2.4][old-packages] and [4593.2.5][mid-artifacts], and dm-verity with a signed
+root hash in [4757.2.4][new-packages]. This check covered Flatcar, not ACL.
 
 ### Would Flatcar's systemd 260 break a node that runs systemd 255?
 
@@ -170,15 +157,10 @@ of RPM upgrades for ACL.
 [4757]: https://github.com/flatcar/scripts/releases/tag/stable-4757.2.0
 [4757-tracing]: https://github.com/flatcar/scripts/releases/tag/stable-4757.2.1
 [4757-arm-boot]: https://github.com/flatcar/scripts/releases/tag/stable-4757.2.2
-[branch-4459]: https://github.com/flatcar/scripts/tree/flatcar-4459
-[branch-4593]: https://github.com/flatcar/scripts/tree/flatcar-4593
-[branch-4757]: https://github.com/flatcar/scripts/tree/flatcar-4757
 [mid-artifacts]: https://stable.release.flatcar-linux.net/amd64-usr/4593.2.5/
-[first-signed-artifacts]: https://stable.release.flatcar-linux.net/amd64-usr/4757.2.0/
 [signing]: https://github.com/flatcar/scripts/pull/3162
 [signing-revert]: https://github.com/flatcar/scripts/pull/3567
 [signing-final]: https://github.com/flatcar/scripts/pull/3619
-[azl-packages]: https://packages.microsoft.com/azurelinux/3.0/prod/base/x86_64/repodata/403c74e3e0a2b43c27ddbd48a32d27167b214969dc12a48a7dbba88ff0f18464-primary.xml.gz
 [acl-containerd]: https://github.com/microsoft/azure-container-linux/blob/424dd38a021e5db60c8310556866380aa9a27329/acl/SPECS/containerd2/containerd2.spec
 [sdk-4459]: https://mirror.release.flatcar-linux.net/sdk/amd64/4459.0.0/flatcar-sdk-amd64-4459.0.0.tar.bz2.CONTENTS.gz
 [sdk-4593]: https://mirror.release.flatcar-linux.net/sdk/amd64/4593.0.0/flatcar-sdk-amd64-4593.0.0.tar.bz2.CONTENTS.gz
