@@ -122,6 +122,19 @@ assert_console_script_timeouts() (
     [[ "${SCRIPT_RESULTS_STATUS[*]}" == 0 ]]
     printf 'PASS: QEMU container script timeout covers both pull retry windows and assertions\n'
 
+    local selinux_script="${SCRIPT_DIR}/tests/run-selinux-avc-test.sh"
+    run_scripts_via_console acl "${selinux_script}"
+    # Three 300s pulls with 45s backoff, three 120s startup operations,
+    # 30 inspect/sleep cycles, two final reads, and four cleanup operations.
+    local selinux_budget=$((3 * 300 + 15 + 30 + 3 * 120 + 30 * (120 + 1) + 2 * 120 + 4 * 120))
+    if ((console_timeout < selinux_budget)); then
+        printf 'FAIL: SELinux script timeout %s is below its %s-second budget\n' \
+            "${console_timeout}" "${selinux_budget}" >&2
+        return 1
+    fi
+    [[ "${SCRIPT_RESULTS_STATUS[*]}" == "0 0" ]]
+    printf 'PASS: QEMU SELinux script timeout covers CRI retries, polling, and cleanup\n'
+
     run_scripts_via_console acl "${SCRIPT_DIR}/tests/run-systemd-health-test.sh"
     [[ "${console_timeout}" == 60 ]]
     run_scripts_via_console acl "true"
@@ -133,7 +146,7 @@ assert_console_script_timeouts() (
         printf 'FAIL: QEMU container script failure was reported as success\n' >&2
         return 1
     fi
-    [[ "${SCRIPT_RESULTS_STATUS[*]}" == "0 0 0 1" ]]
+    [[ "${SCRIPT_RESULTS_STATUS[*]}" == "0 0 0 0 1" ]]
     printf 'PASS: QEMU container script failures remain recorded and propagated\n'
 )
 
