@@ -158,10 +158,11 @@ check_enforced_denial() (
 
     pod_config="$directory/pod.json"
     container_config="$directory/container.json"
+    # Match containerd's systemd cgroup driver; the default parent uses cgroupfs syntax.
     cat > "$pod_config" <<EOF
 {"metadata":{"name":"acl-selinux-probe","namespace":"default","uid":"${directory##*/}","attempt":1},
  "log_directory":"$directory",
- "linux":{"security_context":{"namespace_options":{"network":2}}}}
+ "linux":{"cgroup_parent":"system.slice","security_context":{"namespace_options":{"network":2}}}}
 EOF
     jq -n --arg image "$image" --arg file "$file" '{
         metadata: {name: "acl-selinux-probe"},

@@ -20,7 +20,8 @@ crictl() {
     case "$1" in
         pull) return 0 ;;
         runp)
-            jq -e '.linux.security_context.namespace_options.network == 2' "$2" > /dev/null || return 1
+            jq -e '.linux.cgroup_parent == "system.slice" and
+                   .linux.security_context.namespace_options.network == 2' "$2" > /dev/null || return 1
             printf '%s\n' sandbox-123
             ;;
         create)
