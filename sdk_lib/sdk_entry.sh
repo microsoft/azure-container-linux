@@ -17,6 +17,11 @@ if [[ -n ${PACKAGE_SNAPSHOT_TIME:-} ]]; then
     fi
 fi
 
+if [[ -n ${FASTTRACK_REPO_FILE:-} && ! -f "${FASTTRACK_REPO_FILE}" ]]; then
+    echo "FastTrack repo file not found in SDK: ${FASTTRACK_REPO_FILE}" >&2
+    exit 2
+fi
+
 if [ -n "${SDK_USER_ID:-}" ] ; then
     # If the "core" user from /usr/share/baselayout/passwd has the same ID, allow to take it instead
     usermod --non-unique -u $SDK_USER_ID sdk

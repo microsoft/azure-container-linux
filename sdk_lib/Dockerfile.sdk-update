@@ -3,7 +3,7 @@ ARG BASE
 FROM ${BASE}
 COPY --chown=sdk:sdk sdk_container/ /mnt/host/source
 COPY --chown=sdk:sdk . /mnt/host/source/src/scripts
-RUN printf '%s\n' 'Defaults env_keep += "PACKAGE_SNAPSHOT_TIME"' | \
+RUN printf '%s\n' 'Defaults env_keep += "PACKAGE_SNAPSHOT_TIME FASTTRACK_REPO_FILE"' | \
         install -m0440 /dev/stdin /etc/sudoers.d/91_acl_snapshot
 
 RUN chown sdk:sdk /mnt/host/source
