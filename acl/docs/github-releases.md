@@ -53,6 +53,14 @@ uncertainties for the maintainer; **do not commit or publish it**.
 Edit the draft directly if needed. Preparing or reviewing it does not
 authorize publication.
 
+For a retrospective comparison, explicitly request a **shadow run** for an
+already-published version (or the latest non-draft/non-prerelease release).
+The agent preserves the original body unchanged, independently generates a
+new Markdown draft against that target's preceding shipped baseline, then
+reconciles the differences in the private note. Existing tags/releases are
+expected in this read-only mode; they never authorize replacement/publication.
+Do not treat old release prose as missing package or runtime evidence.
+
 ## Publish after approval
 
 In a later turn, explicitly approve the **reviewed draft file, version,
@@ -92,6 +100,39 @@ the artifacts shipped, that the inventory lists every shipped sysext, that the
 packages have a particular origin, or that publication is approved.
 
 ### Package inventories and comparisons
+
+#### Acquire small evidence files first
+
+Use the configured ADO tools to identify the exact Azure producer run and
+artifact name. If the available tool only downloads whole artifacts, use:
+
+```powershell
+python .github/skills/publish-acl-release/scripts/fetch_artifact.py --organization <organization-url> --project <project> --build-id <pinned-build-id> --artifact-name <exact-Azure-artifact> --output-directory <new-private-directory> > <private-acquisition.json>
+```
+
+This helper requires the Azure CLI with its `azure-devops` extension and
+existing authorized read access, not release/tag write permissions. It writes
+only to a new private directory outside the checkout.
+
+For `PipelineArtifact`, it reads the root index using `resource.data` as a
+blob `fileId`, then downloads selected small files using each `items[].blob.id`.
+It never requests the whole-artifact ZIP. It selects final
+`package-manifest*.spdx.json`, supported manifest-input sidecars, and allowlisted
+final `*_packages.txt` exports. VHD/raw payloads, scanned SBOMs, Docker/test
+sysexts, and RPM staging inventories are excluded. The default limits are
+16 MiB per selected file and 64 MiB total, checked against the index before
+payload reads. Referenced/unsupported indexes, duplicate/unsafe paths, mismatched
+sizes, authentication failures and unsupported storage fail explicitly.
+Use a new directory for a retry, preserving failed evidence.
+
+Metadata, file IDs, paths and SHA-256 digests are **private**. The hashes describe
+the observed downloads, not an independent proof of shipment or reproducibility.
+Verify finalization, publication association, architecture and actual sysext
+inclusion separately. A file's absence from an export is not proof it was not
+built or shipped. Individual-file access may work even when a whole-artifact
+tool has no file filter; try this retrieval before declaring evidence inaccessible.
+
+#### Strict manifest comparison
 
 Prepare one JSON inventory for each confirmed publication. This minimal
 example includes the two OS images; add **every selected Azure sysext** from
@@ -192,6 +233,64 @@ differences for review and explicitly distinguishes verified
 architecture-specific component availability. It does not decide which
 package differences are expected, prove equal image contents, or infer CVEs.
 
+#### Supplementary final build RPM exports
+
+Some historical builds export only `acl_production_image_packages.txt` and
+`<sysext>_packages.txt`, not their os-manifests or exact generation inputs.
+These lists contain one final `name-[epoch:]version-release.arch` per line.
+They must not be promoted to manifest evidence: separately verify the pinned
+code queries the final root after cleanup, and keep build/shipment association
+and sysext inclusion caveats explicit.
+
+Use a **separate** inventory with the same architecture/component/status
+schema, `"provenance": "final-rpm-export"`, the exact export `path`, and the
+private `artifact`/`evidence` assertions. Do not pass it to `packages`/`parity`,
+which continue to reject it.
+
+```powershell
+python .github/skills/publish-acl-release/scripts/verify_release.py exports --baseline <baseline-export-inventory.json> --target <target-export-inventory.json> > <private-export-diff.json>
+```
+
+This reuses RPM normalization and multiversion comparison, not a second manual
+implementation. `inventory_comparison_complete` describes only export
+coverage. `comparison_complete` is **always false**, with exit **1**, even
+when all exports are present: the shipped os-manifest comparison is still
+unverified. Do not synthesize SPDX or missing supplier/origin fields from a
+NEVRA list. The observed inventory transitions may be shown in a separately
+labeled shadow/review subsection, not as verified shipped package changes.
+Publication still needs explicit acceptance/disclosure of the strict gap.
+
+An empty OS export is invalid. An empty sysext export can describe a valid
+sysext with no packages unique to it; mark it available only when the pinned
+logs/code verify that case, not a missing database or failed query.
+
+#### Render the package excerpt
+
+```powershell
+python .github/skills/publish-acl-release/scripts/verify_release.py render-packages --comparison <private-package-or-export-diff.json> > <public-package-excerpt.md>
+```
+
+The renderer consumes `packages` or `exports` JSON, never raw artifact metadata,
+and emits only public package/component names, EVRs, affected architectures
+and coverage. It alphabetizes changes, coalesces identical transitions only
+within their component, includes additions/removals, and distinguishes missing
+coverage from unchanged manifests or unchanged build exports. It retains the
+mandatory supplementary-evidence warning for exports. Its exit code reflects
+the comparison's strict completeness (0/1); malformed input is exit 2.
+This is an excerpt to review under **Packages**, not a whole release or approval.
+To avoid losing transitions while assembling the draft, create a local template
+with exactly one standalone `{{PACKAGE_COMPARISON}}` in its **Packages**
+section (after the provenance table and strict-coverage note), then run:
+
+```powershell
+python .github/skills/publish-acl-release/scripts/verify_release.py render-packages --comparison <private-package-or-export-diff.json> --template <local-template.md> > <new-public-draft.md>
+```
+
+The script replaces only that marker, retaining the rest of the template and
+the complete generated excerpt. The template is not a publishable draft.
+Never rerender over a maintainer-reviewed file; publication reads that file
+unchanged and revalidates it rather than regenerating its contents.
+
 ### Complete commit accounting
 
 After fetching the relevant public refs without changing the working tree:
@@ -261,6 +360,17 @@ Outside the inventory section, single-backtick code spans are supported only
 when opened and closed on the same line, for example package names/versions
 in **Packages**. Unsupported syntax or duplicate inventory headings produces
 explicit accounting errors and exit **1**, never `complete: true`.
+Line boundaries are CR, LF and CRLF only, matching Markdown; Unicode separators,
+NEL, form feed and other Python `splitlines()` boundaries cannot create a fake
+section boundary. Use unindented ATX headings (`# Title`, `## Title`, etc.)
+with one ASCII space after the hashes and no closing hashes. Level-two titles
+must be plain text with single spaces, not inline formatting, links or HTML
+entities. Setext headings and horizontal rules are unsupported throughout the
+draft, as are headings nested in blockquotes or lists (including combined
+containers). Section boundaries use the same validated ASCII heading spacing,
+not Unicode whitespace. These constraints reject alternate rendered inventories before a canonical
+one, rather than overlooking their PR/commit bullets. Package code spans in
+level-three component headings remain supported.
 These restrictions apply only to the public release draft, not this guide,
 the PR description, or the separate private evidence note. If a reviewed
 draft needs reformatting to pass, preserve its substantive edits and obtain
@@ -270,6 +380,45 @@ The tool checks exact ledger coverage and reference presence, **not** the
 truth of PR membership, affiliation, prose, or links' network availability.
 Those remain evidence-based agent/maintainer checks. Repeat these commands
 against the reviewed files before publishing, without regenerating the draft.
+
+### Complete pipeline-file accounting
+
+Save every page of the exact authorized baseline/target pipeline endpoint
+diff. The input must have `"allChangesIncluded": true`; do not manufacture
+that flag on a truncated response. For each diff, create a private ledger:
+
+```json
+{
+  "baseCommit": "<full baseline pipeline SHA>",
+  "targetCommit": "<full target pipeline SHA>",
+  "entries": [
+    {
+      "paths": ["/path/to/changed-file.yml"],
+      "classification": "user-facing",
+      "reason": "<verified behavior that affects this publication>",
+      "evidence": "<private exact diff plus execution/artifact evidence>"
+    }
+  ]
+}
+```
+
+Classify each changed non-directory path exactly once as `user-facing`,
+`excluded`, or `unverified`; grouped paths are allowed only when the same
+reason/evidence covers them. `excluded` also needs evidence, not an assumption
+that a directory called tests/CI cannot affect an image. An `unverified` entry
+needs a reason and keeps the check incomplete. Deletions and submodule changes
+remain in scope.
+
+```powershell
+python .github/skills/publish-acl-release/scripts/verify_release.py pipeline --diff <private-endpoint-diff.json> --accounting <private-pipeline-ledger.json> > <private-pipeline-accounting.json>
+```
+
+Exit 0 means every file was accounted for without unresolved classifications;
+1 identifies missing/repeated/extra paths or unresolved entries; 2 rejects
+truncation, stale endpoint SHAs, missing evidence or invalid input. This checks
+accounting, **not** classification truth. Review effective parameters, shared
+template-resource changes, and actual execution separately; this ledger cannot
+prove that a pipeline-only runtime claim is true.
 
 ### Testing the tooling
 

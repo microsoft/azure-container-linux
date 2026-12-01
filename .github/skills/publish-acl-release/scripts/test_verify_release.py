@@ -199,6 +199,172 @@ class ReleaseTests(EvidenceTests):
         self.assertEqual(len(result["components"][0]["differences"]), 1)
 
 
+class ExportAndRenderingTests(EvidenceTests):
+    def exports(self, label, version):
+        entries = []
+        for arch, rpm_arch in (("AMD64", "x86_64"), ("ARM64", "aarch64")):
+            path = self.directory / f"{label}-{arch}.txt"
+            path.write_text(f"base-{version}-1.azl3.{rpm_arch}\n", encoding="utf-8")
+            entry = self.artifact(path, arch)
+            entry["provenance"] = "final-rpm-export"
+            entries.append(entry)
+        return self.inventory(f"{label}.json", entries)
+
+    def test_final_exports_normalize_epochs_keep_versions_and_reject_wrong_formats(self):
+        path = self.directory / "export.txt"
+        path.write_text("kernel-0:1-1.azl3.x86_64\nkernel-1-1.azl3.x86_64\n"
+                        "kernel-2-1.azl3.x86_64\nca-certificates-1:3.0-20.azl3.noarch\n",
+                        encoding="utf-8")
+        packages, evidence = verify.read_rpm_export(path, "AMD64")
+        self.assertEqual(len(packages[("kernel", "x86_64")]), 2)
+        self.assertEqual(evidence["duplicate_entries"], 1)
+        self.assertEqual(evidence["package_count"], 3)
+        for invalid in ("kernel-1-1.aarch64", "kernel-1-1.src", "-1-1.x86_64",
+                        "a\t1\t1\tx86_64", "", "a-x:y-1.x86_64"):
+            path.write_text(invalid, encoding="utf-8")
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                verify.read_rpm_export(path, "AMD64")
+
+    def test_supplementary_exports_never_pass_manifest_verification(self):
+        before, after = self.exports("before", "1"), self.exports("after", "2")
+        process = self.cli("exports", "--baseline", before, "--target", after)
+        self.assertEqual(process.returncode, 1, process.stderr)
+        result = json.loads(process.stdout)
+        self.assertTrue(result["inventory_comparison_complete"])
+        self.assertFalse(result["comparison_complete"])
+        self.assertEqual(result["evidence_kind"], "rpm-export")
+        self.assertEqual(result["components"][0]["changes"][0]["after"], "2-1.azl3")
+        strict = self.cli("packages", "--baseline", before, "--target", after)
+        self.assertEqual(strict.returncode, 2)
+        self.assertIn("final manifest provenance required", strict.stderr)
+        rendered = verify.render_packages(result)
+        self.assertIn("Supplementary build RPM inventories only", rendered)
+        self.assertIn("not os-manifests", rendered)
+        self.assertIn("- `base`: `1-1.azl3` -> `2-1.azl3` (AMD64 and ARM64).", rendered)
+        self.assertNotIn(str(self.directory), rendered)
+        result["comparison_complete"] = True
+        with self.assertRaisesRegex(ValueError, "cannot complete"):
+            verify.render_packages(result)
+
+    def test_render_coalesces_only_identical_transitions_within_a_component(self):
+        before = self.inventory("before.json", self.os_entries("1"))
+        after = self.inventory("after.json", self.os_entries("2"))
+        result = verify.compare_packages(before, after)
+        result["components"][0]["baseline"]["evidence"] = "PRIVATE source provenance"
+        result["components"][0]["changes"] += [
+            {"package": "added", "before": None, "after": "1:1-1"},
+            {"package": "removed", "before": "1-1", "after": None}]
+        other = copy.deepcopy(result["components"][0])
+        other["component"] = "oem-azure"
+        other["changes"] = [{"package": "base", "before": "1-1.azl3", "after": "3-1.azl3"}]
+        result["components"].append(other)
+        text = verify.render_packages(result)
+        self.assertIn("### OS image", text)
+        self.assertIn("### `oem-azure` sysext", text)
+        self.assertIn("`base`: `1-1.azl3` -> `2-1.azl3` (AMD64 and ARM64)", text)
+        self.assertIn("`base`: `1-1.azl3` -> `3-1.azl3` (AMD64)", text)
+        self.assertLess(text.index("`added`:"), text.index("`base`:"))
+        self.assertIn("added at `1:1-1`", text)
+        self.assertIn("removed; previously `1-1`", text)
+        self.assertNotIn("PRIVATE", text)
+        self.assertNotIn(str(self.directory), text)
+
+    def test_render_keeps_missing_coverage_distinct_from_unchanged_exports(self):
+        inventory = self.exports("same", "1")
+        result = verify.compare_packages(inventory, inventory, source="rpm-export")
+        text = verify.render_packages(result)
+        self.assertIn("Build RPM exports without version changes", text)
+        self.assertNotIn("Images without package changes", text)
+        result["components"][1].update(status="unverified", changes=[])
+        text = verify.render_packages(result)
+        self.assertIn("Unverified comparison coverage", text)
+        self.assertIn("`os` (ARM64)", text)
+        result["components"][0]["changes"] = [
+            {"package": "bad`name", "before": "1-1", "after": "2-1"}]
+        with self.assertRaisesRegex(ValueError, "package name"):
+            verify.render_packages(result)
+
+    def test_verified_empty_sysext_export_is_not_an_empty_os_inventory(self):
+        inventory = self.exports("same", "1")
+        document = verify.read_json(inventory)
+        path = self.directory / "empty.txt"
+        path.write_text("", encoding="utf-8")
+        entry = self.artifact(path, component="containerd")
+        entry["provenance"] = "final-rpm-export"
+        entry["evidence"] = "pinned logs confirm valid sysext with no unique packages, not a query failure"
+        document["artifacts"].append(entry)
+        self.write_json(inventory.name, document)
+        entries = verify.load_inventory(inventory, source="rpm-export")
+        self.assertEqual(entries[("AMD64", "containerd")][1]["package_count"], 0)
+        with self.assertRaisesRegex(ValueError, "no RPM"):
+            verify.read_rpm_export(path, "AMD64")
+
+    def test_template_inserts_the_entire_generated_excerpt_without_touching_other_prose(self):
+        inventory = self.exports("same", "1")
+        result = verify.compare_packages(inventory, inventory, source="rpm-export")
+        marker = "{{PACKAGE_COMPARISON}}"
+        template = "# Release\n\n## Packages\n\nProvenance stays.\n\n" + marker + "\n\n## Changes\n\nKeep.\n"
+        text = verify.render_packages(result, template)
+        self.assertIn(verify.render_packages(result).strip(), text)
+        self.assertTrue(text.endswith("\n\n## Changes\n\nKeep.\n"))
+        self.assertIn("Provenance stays.", text)
+        self.assertNotIn(marker, text)
+        for invalid in (template + marker, template.replace(marker, "inline " + marker),
+                        template.replace("## Packages", "## Changes")):
+            with self.subTest(template=invalid), self.assertRaises(ValueError):
+                verify.render_packages(result, invalid)
+
+
+class PipelineAccountingTests(EvidenceTests):
+    def setUp(self):
+        super().setUp()
+        self.diff = {"baseCommit": "a" * 40, "targetCommit": "b" * 40,
+                     "allChangesIncluded": True, "changes": [
+                         {"item": {"gitObjectType": "blob", "path": "/pipeline.yml"}},
+                         {"item": {"gitObjectType": "blob", "path": "/script.sh"}},
+                         {"item": {"gitObjectType": "tree", "path": "/folder"}}]}
+        self.ledger = {"baseCommit": "a" * 40, "targetCommit": "b" * 40, "entries": [
+            {"paths": ["/pipeline.yml"], "classification": "user-facing",
+             "reason": "verified image selection", "evidence": "pinned diff and build logs"},
+            {"paths": ["/script.sh"], "classification": "excluded",
+             "reason": "does not run in the selected build", "evidence": "pinned call site"}]}
+
+    def check(self):
+        return verify.check_pipeline(self.write_json("diff.json", self.diff),
+                                     self.write_json("ledger.json", self.ledger))
+
+    def test_every_pipeline_file_requires_pinned_nonduplicate_evidence(self):
+        self.assertTrue(self.check()["complete"])
+        self.assertEqual(self.check()["file_count"], 2)
+        self.ledger["entries"][1]["classification"] = "unverified"
+        self.assertFalse(self.check()["complete"])
+        self.assertEqual(self.check()["unverified_paths"], ["/script.sh"])
+        self.ledger["entries"].pop()
+        self.assertEqual(self.check()["unaccounted_paths"], ["/script.sh"])
+        self.ledger["entries"][0]["paths"] += ["/pipeline.yml", "/outside"]
+        errors = self.check()["errors"]
+        self.assertTrue(any("multiply accounted" in error for error in errors))
+        self.assertTrue(any("out-of-range" in error for error in errors))
+
+    def test_truncation_stale_endpoints_and_unsupported_classifications_fail(self):
+        original = copy.deepcopy(self.ledger)
+        self.diff["allChangesIncluded"] = False
+        with self.assertRaisesRegex(ValueError, "truncated"):
+            self.check()
+        self.diff["allChangesIncluded"] = True
+        self.ledger["targetCommit"] = "c" * 40
+        with self.assertRaisesRegex(ValueError, "endpoint"):
+            self.check()
+        self.ledger = copy.deepcopy(original)
+        self.ledger["entries"][0]["classification"] = "scaffolding-guess"
+        with self.assertRaisesRegex(ValueError, "classification"):
+            self.check()
+        self.ledger = original
+        self.ledger["entries"][0]["evidence"] = ""
+        with self.assertRaisesRegex(ValueError, "evidence"):
+            self.check()
+
+
 class AccountingMarkdownTests(EvidenceTests):
     def setUp(self):
         super().setUp()
@@ -242,6 +408,49 @@ class AccountingMarkdownTests(EvidenceTests):
                 result = self.check_notes(text)
                 self.assertFalse(result["complete"])
                 self.assertTrue(any("unsupported Markdown" in error for error in result["errors"]))
+
+    def test_new_accounting_does_not_treat_unicode_separators_as_markdown_newlines(self):
+        extra = f"- Extra. ([commit]({self.extra_url}))\n"
+        for separator in ("\u2028", "\u2029", "\x85", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e"):
+            text = self.heading + self.bullet.rstrip("\n") + separator + "## Other\n" + extra
+            with self.subTest(separator=repr(separator)):
+                self.assertFalse(self.check_notes(text)["complete"])
+        for separator in ("\n", "\r\n", "\r"):
+            with self.subTest(separator=repr(separator)):
+                self.assertTrue(self.check_notes(
+                    (self.heading + self.bullet).replace("\n", separator))["complete"])
+
+    def test_new_accounting_rejects_noncanonical_rendered_inventory_headings(self):
+        extra = f"- Extra. ([commit]({self.extra_url}))\n\n"
+        for heading in ("## Pull requests and commits ##",
+                        " ## Pull requests and commits",
+                        "   ## Pull requests and commits",
+                        "##\tPull requests and commits",
+                        "##  Pull requests and commits",
+                        "## Pull  requests and commits",
+                        "## Pull requests and *commits*",
+                        "## Pull requests and `commits`",
+                        "## Pull requests and comm&#105;ts",
+                        "Pull requests and commits\n---"):
+            with self.subTest(heading=heading):
+                result = self.check_notes(heading + "\n\n" + extra + self.heading + self.bullet)
+                self.assertFalse(result["complete"])
+                self.assertTrue(any("unsupported Markdown" in error for error in result["errors"]))
+
+    def test_review_section_boundaries_require_ascii_heading_spacing(self):
+        extra = f"- Extra. ([commit]({self.extra_url}))\n"
+        for separator in ("\u2028", "\u2029", "\x85", "\xa0", "\u2003", "\x0b", "\x0c"):
+            text = self.heading + self.bullet + "##" + separator + "Other\n" + extra
+            with self.subTest(separator=repr(separator)):
+                self.assertFalse(self.check_notes(text)["complete"])
+
+    def test_review_container_wrapped_headings_cannot_hide_a_second_inventory(self):
+        for prefix in ("> ", ">> ", "- ", "1. ", "- > ", "> 1. - "):
+            alias = (prefix + "## Pull requests and commits\n"
+                     + prefix + f"- Extra. ([commit]({self.extra_url}))\n\n")
+            for text in (alias + self.heading + self.bullet, self.heading + self.bullet + alias):
+                with self.subTest(prefix=prefix, before=text.startswith(alias)):
+                    self.assertFalse(self.check_notes(text)["complete"])
 
     def test_extra_autolinks_reference_links_and_bare_urls_fail_closed(self):
         for extra in (

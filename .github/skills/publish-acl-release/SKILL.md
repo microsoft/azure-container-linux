@@ -39,6 +39,15 @@ comparison scripts. Save their JSON output with the **private** evidence,
 not the public notes. A successful check is not publication approval or proof
 that an input artifact shipped.
 
+For an explicitly requested **shadow run of an already-published release**,
+do not publish or mutate tags/releases. Record the existing tag/release check
+as expected, rather than comparing the release against itself or bypassing
+the publication guard. Resolve that historical target's preceding shipped
+baseline. Save the original body unchanged, generate an independent shadow
+draft, and reconcile differences afterwards in the private evidence note.
+Separate missing acquisition/tooling from unsupported historical claims:
+the original prose is not proof of package contents or runtime behavior.
+
 ## 1. Pin the candidate and the last published baseline
 
 Start from the maintainer-provided publisher run URL. Read the run under the
@@ -185,6 +194,16 @@ are unavailable, use exact manifest-generation inputs only after verifying
 the pinned build consumed them (as detailed below); otherwise mark the
 package comparison as unverified rather than claiming parity.
 
+List each pinned Azure producer's artifacts before declaring evidence
+unavailable. For `PipelineArtifact` storage, use
+[`scripts/fetch_artifact.py`](scripts/fetch_artifact.py) as documented in the
+guide: it reads the small root file index, then retrieves selected evidence
+by blob `fileId`. The lack of a file filter in a whole-artifact downloader
+does not establish that individual files are inaccessible. The script does
+not download VHDs, raw images, filesystem-scanned SBOMs, or unrelated sysexts.
+Keep its indexes, file identities and digests private. Download success does
+not establish publication, finalization or sysext inclusion.
+
 ### Release-to-release package changes
 
 For the confirmed shipped baseline and target, compare the **os-manifests**
@@ -224,6 +243,31 @@ If only verified final manifest-generation inputs exist, convert them with
 the repository's manifest generator as documented in the guide, explicitly
 marking indirect provenance; never present the result as an extracted manifest.
 Distinguish shipped components from build-only or unpublished companions.
+
+If the exact Azure build exports only final `*_packages.txt` NEVRA lists,
+retain them rather than stopping at the first missing manifest. After verifying
+their finalization and build provenance, run `verify_release.py exports` with
+separate `final-rpm-export` inventories. This is supplementary evidence, **not**
+a fallback that passes `packages` or `parity`: it always returns exit 1 and
+`comparison_complete: false`. Never relabel the exported list as a manifest
+input, synthesize an os-manifest from it, or use it to claim shipped sysext
+inclusion. A shadow/review draft may include its separately labeled observed
+build-inventory transitions with the generated caveat; strict manifest gaps
+remain visible and require explicit maintainer acceptance before publication.
+If finalization cannot be verified, keep the export unverified too.
+
+Run `verify_release.py render-packages --comparison <private-comparison.json>`
+for the deterministic public package excerpt, for either evidence kind.
+It sorts and groups transitions per component, coalesces identical transitions
+across architectures, and keeps missing evidence, unchanged manifests and
+unchanged build exports distinct. Do not manually transcribe the JSON, drop
+its coverage caveat, or copy private artifact paths/provenance into the public
+draft. Review the rendered result; it is not publication approval.
+Prefer its `--template <local-template.md>` mode: put one standalone
+`{{PACKAGE_COMPARISON}}` in the template's **Packages** section and redirect
+the rendered whole draft to a new file. This inserts every transition and
+coverage caveat without the agent accidentally omitting lines while copying
+an excerpt. Never rerender over a maintainer-reviewed draft.
 
 Extend the public **Packages** section after the provenance table with
 **separate subsections for the OS image and individual selected sysexts that
@@ -315,7 +359,12 @@ grammar**: plain single-line `- ` inventory bullets and canonical inline
 PR/commit links, not code, images, autolinks, or reference-style links. Keep
 HTML/comments, code blocks, escapes, and reference definitions out of the
 entire public draft; single-line package code spans remain supported outside
-the inventory. Unsupported syntax fails accounting instead of being silently
+the inventory and level-two headings. Use unindented ATX headings with one
+space after the hashes and no closing hashes; level-two titles are plain,
+single-spaced text. No Setext headings or horizontal rules are supported.
+Headings inside blockquotes or list containers are unsupported too.
+Only CR/LF line endings delimit sections, not Unicode separators.
+Unsupported syntax fails accounting instead of being silently
 ignored. The checker verifies coverage and links,
 not PR membership or the accuracy of the prose. An approved initial release
 uses only its explicitly approved source-development range; do not invent a
@@ -360,6 +409,15 @@ and the evidence for each classification. With no shipped baseline, inspect
 the target's effective configuration and verified behavior; do not invent a
 pipeline release-to-release range. Missing revisions, logs, diffs, or a
 behavioral conclusion must be flagged as unverified for user review.
+
+For each exact endpoint diff, run `verify_release.py pipeline --diff
+<private-complete-diff.json> --accounting <private-pipeline-ledger.json>` using
+the guide's schema. Account for every changed file exactly once, including
+excluded scaffolding with evidence, and explicitly mark unresolved files
+`unverified`. A file/category count is not a completed behavioral audit.
+The checker rejects truncated inventories and stale endpoints and fails
+incomplete/unverified accounting; it cannot judge the classifications.
+Template-resource diffs and effective parameters still need their own review.
 
 Include **only verified user-facing outcomes** in the public notes: changed
 image contents or package selection, security-policy defaults, signing/trust,
@@ -540,6 +598,11 @@ Compare the manifest digests and range endpoints with the reviewed evidence.
 Any input error or accounting gap must be resolved; package coverage gaps
 require explicit maintainer acceptance and disclosure, never a parity claim.
 Do not overwrite the reviewed public file with tool output.
+
+Also rerun applicable `pipeline` ledgers and any supplementary `exports`
+comparison, preserving the reviewed caveats. A complete build-export inventory
+never clears an os-manifest gap. Shadow runs stop before this publication
+phase regardless of check results.
 
 Create the release at the exact target SHA with the reviewed file:
 

@@ -153,7 +153,34 @@ def selected_component(component):
             or re.fullmatch(r"nvidia-[A-Za-z0-9_.+-]+", component) is not None)
 
 
-def load_inventory(path):
+def read_rpm_export(path, architecture, *, allow_empty=False):
+    """Read final NEVRA exports without pretending they are os-manifest inputs."""
+    raw = path.read_bytes()
+    packages = defaultdict(set)
+    count = duplicates = 0
+    for line in raw.decode("utf-8").splitlines():
+        if not line:
+            continue
+        nevra, separator, arch = line.rpartition(".")
+        parts = nevra.rsplit("-", 2)
+        if (not separator or arch not in ARCHITECTURES[architecture] or len(parts) != 3
+                or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.+-]*", parts[0])):
+            raise ValueError(f"{path}: invalid final NEVRA export: {line!r}")
+        name, version, release = parts
+        if name == "gpg-pubkey":
+            continue
+        evr = EVR.parse(f"{version}-{release}")
+        key = (name, arch)
+        duplicates += evr in packages[key]
+        packages[key].add(evr)
+        count += 1
+    if not packages and not allow_empty:
+        raise ValueError(f"{path}: no RPM packages in final export")
+    return packages, {"path": str(path), "sha256": hashlib.sha256(raw).hexdigest(),
+                      "package_count": count - duplicates, "duplicate_entries": duplicates}
+
+
+def load_inventory(path, *, source="manifest"):
     document = read_json(path)
     if document.get("image") != "azure":
         raise ValueError(f"{path}: inventory must identify image as 'azure'")
@@ -175,12 +202,17 @@ def load_inventory(path):
         if status == "available":
             evidence["artifact"] = required_text(item.get("artifact"), "artifact identity")
             provenance = item.get("provenance")
-            if provenance not in {"final-manifest", "verified-final-inputs"}:
-                raise ValueError(f"{path}: {arch}/{component}: final manifest provenance required")
+            allowed = ({"final-manifest", "verified-final-inputs"} if source == "manifest"
+                       else {"final-rpm-export"})
+            if provenance not in allowed:
+                label = "final manifest" if source == "manifest" else "final RPM export"
+                raise ValueError(f"{path}: {arch}/{component}: {label} provenance required")
             evidence["provenance"] = provenance
             evidence["evidence"] = required_text(item.get("evidence"), "private provenance evidence")
             manifest = Path(required_text(item.get("path"), "manifest path"))
-            packages, details = read_manifest(Path(path).parent / manifest, arch)
+            resolved = Path(path).parent / manifest
+            packages, details = (read_manifest(resolved, arch) if source == "manifest"
+                                 else read_rpm_export(resolved, arch, allow_empty=component != "os"))
             evidence.update(details)
         else:
             evidence["reason"] = required_text(item.get("reason"), "availability reason")
@@ -206,8 +238,9 @@ def package_changes(before, after):
     return changes
 
 
-def compare_packages(baseline, target):
-    before, after = load_inventory(baseline), load_inventory(target)
+def compare_packages(baseline, target, *, source="manifest"):
+    before = load_inventory(baseline, source=source)
+    after = load_inventory(target, source=source)
     components = {component for _, component in before.keys() | after.keys()} | {"os"}
     keys = {(arch, component) for arch in ARCHITECTURES for component in components}
     results = []
@@ -228,7 +261,81 @@ def compare_packages(baseline, target):
                 "changed" if changes else "unchanged")
             result.update(status=status, changes=changes)
         results.append(result)
-    return {"comparison_complete": complete, "components": results}
+    return {"evidence_kind": source, "inventory_comparison_complete": complete,
+            "comparison_complete": complete and source == "manifest", "components": results}
+
+
+def render_packages(result, template=None):
+    """Render only public-safe identities, never private provenance or artifact paths."""
+    source = result["evidence_kind"]
+    if source not in {"manifest", "rpm-export"}:
+        raise ValueError("unsupported package evidence kind")
+    if source == "rpm-export" and result["comparison_complete"]:
+        raise ValueError("supplementary exports cannot complete os-manifest verification")
+    lines = []
+    if source == "rpm-export":
+        lines += ["**Supplementary build RPM inventories only:** These are final build NEVRA "
+                  "exports, not os-manifests or verified manifest-generation inputs. They do "
+                  "not verify shipped package contents, sysext inclusion, or payload equality.", ""]
+    missing, unchanged, not_built = [], defaultdict(list), defaultdict(list)
+    changes = defaultdict(lambda: defaultdict(set))
+    for entry in result["components"]:
+        component, arch, status = entry["component"], entry["architecture"], entry["status"]
+        if arch not in ARCHITECTURES or not selected_component(component):
+            raise ValueError("invalid architecture/component in comparison")
+        if status == "unverified":
+            missing.append(f"`{component}` ({arch})")
+            continue
+        if status == "not-built":
+            not_built[component].append(arch)
+            continue
+        if status == "unchanged":
+            unchanged[component].append(arch)
+        elif status not in {"changed", "added-component", "removed-component"}:
+            raise ValueError(f"unsupported comparison status: {status}")
+        for change in entry["changes"]:
+            name, before, after = change["package"], change["before"], change["after"]
+            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.+-]*", name):
+                raise ValueError("unsupported package name for public Markdown")
+            before = str(EVR.parse(before)) if before is not None else None
+            after = str(EVR.parse(after)) if after is not None else None
+            if before is None and after is None:
+                raise ValueError("package change has no before/after identity")
+            changes[component][(name, before, after)].add(arch)
+    if missing:
+        lines += ["**Unverified comparison coverage:** " + ", ".join(sorted(missing)) + ".", ""]
+    if not_built:
+        lines += ["**Explicit component absence:** " + "; ".join(
+            f"`{name}` ({', '.join(sorted(arches))})"
+            for name, arches in sorted(not_built.items())) + ".", ""]
+    if unchanged:
+        label = ("Images without package changes" if source == "manifest"
+                 else "Build RPM exports without version changes")
+        lines += [f"**{label}:** " + "; ".join(
+            f"`{name}` ({', '.join(sorted(arches))})"
+            for name, arches in sorted(unchanged.items())) + ".", ""]
+    for component in sorted(changes, key=lambda name: (name != "os", name)):
+        title = "OS image" if component == "os" else f"`{component}` sysext"
+        if source == "rpm-export":
+            title += " build RPM export"
+        lines += [f"### {title}", ""]
+        for (name, before, after), arches in sorted(
+                changes[component].items(), key=lambda item: tuple(value or "" for value in item[0])):
+            transition = (f"added at `{after}`" if before is None else
+                          f"removed; previously `{before}`" if after is None else
+                          f"`{before}` -> `{after}`")
+            lines.append(f"- `{name}`: {transition} ({' and '.join(sorted(arches))}).")
+        lines.append("")
+    rendered = "\n".join(lines).rstrip() + "\n"
+    if template is not None:
+        marker = "{{PACKAGE_COMPARISON}}"
+        if template.count(marker) != 1 or marker not in re.split(r"\r\n|\r|\n", template):
+            raise ValueError("template requires exactly one standalone {{PACKAGE_COMPARISON}}")
+        headings = re.findall(r"^## (.+)$", template.split(marker)[0], flags=re.MULTILINE)
+        if not headings or headings[-1].rstrip("\r") != "Packages":
+            raise ValueError("package template marker must be in the Packages section")
+        rendered = template.replace(marker, rendered.rstrip("\n"))
+    return rendered
 
 
 def compare_architectures(inventory):
@@ -306,7 +413,7 @@ PUBLIC_SOURCE_REFERENCE = re.compile(
 def accounting_references(text):
     """Validate a narrow Markdown grammar instead of guessing at rendered visibility."""
     errors = []
-    lines = text.splitlines()
+    lines = re.split(r"\r\n|\r|\n", text)
     # These constructs can hide a heading/bullet or change link interpretation
     # across section boundaries. Reject them throughout the public draft.
     for number, line in enumerate(lines, 1):
@@ -316,6 +423,29 @@ def accounting_references(text):
                 or re.match(r"^ {0,3}\[[^]]+\]:", line)):
             errors.append(f"unsupported Markdown at notes line {number}: "
                           "no HTML/autolinks, escapes, block/multiline code, or reference definitions")
+        heading = re.fullmatch(r"( {0,3})(#{1,6})([ \t]+|$)(.*)", line)
+        if heading:
+            indent, level, spacing, title = heading.groups()
+            title = title.rstrip(" \t")
+            if (indent or spacing != " " or re.search(r"[ \t]+#+$", title)
+                    or (level == "##" and (
+                        title != " ".join(title.split())
+                        or re.search(r"[`*_\[\]]|&(?:#[0-9]+|#[xX][0-9a-fA-F]+|[A-Za-z0-9]+);", title)))):
+                errors.append(f"unsupported Markdown heading at notes line {number}: "
+                              "use unindented ATX headings, one space after '#', no closing hashes, "
+                              "and plain single-spaced level-two titles")
+        if re.fullmatch(r" {0,3}(?:=+|-+)[ \t]*", line):
+            errors.append(f"unsupported Markdown at notes line {number}: "
+                          "use ATX headings, not Setext headings or horizontal rules")
+        nested = line
+        while prefix := re.match(
+                r"^ {0,3}(?:>[ \t]*|(?:[-+*]|[0-9]{1,9}[.)])[ \t]+)", nested):
+            nested = nested[prefix.end():]
+        if nested != line and (
+                re.match(r"^ {0,3}#{1,6}(?:[ \t]|$)", nested)
+                or re.fullmatch(r" {0,3}(?:=+|-+)[ \t]*", nested)):
+            errors.append(f"unsupported Markdown heading at notes line {number}: "
+                          "no headings inside blockquotes or lists")
     headings = [index for index, line in enumerate(lines)
                 if re.fullmatch(r"## Pull requests and commits[ \t]*", line)]
     if len(headings) != 1:
@@ -323,8 +453,9 @@ def accounting_references(text):
     if errors:
         return [], errors
     start = headings[0] + 1
+    # Match the validated ATX grammar, not Unicode whitespace accepted by \s.
     end = next((index for index in range(start, len(lines))
-                if re.match(r"^#{1,2}(?:\s|$)", lines[index])), len(lines))
+                if re.match(r"^#{1,2} ", lines[index])), len(lines))
     inline_link = re.compile(
         r"\[([^\[\]`\\<>!&\r\n]+)\]\((https://[^\s()<>`\\]+)\)"
     )
@@ -397,12 +528,69 @@ def check_accounting(inventory, ledger, notes):
     return {"complete": not errors, "errors": errors}
 
 
+def check_pipeline(diff_path, ledger_path):
+    diff, ledger = read_json(diff_path), read_json(ledger_path)
+    if diff.get("allChangesIncluded") is not True:
+        raise ValueError("pipeline endpoint diff is truncated or its completeness is unknown")
+    for key in ("baseCommit", "targetCommit"):
+        if (not re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", diff.get(key, ""))
+                or ledger.get(key) != diff[key]):
+            raise ValueError("pipeline ledger must match the exact diff endpoint SHAs")
+    expected = set()
+    for change in diff["changes"]:
+        item = change["item"]
+        kind = item.get("gitObjectType")
+        if kind == "tree":
+            continue
+        if kind not in {"blob", "commit"}:
+            raise ValueError("unsupported pipeline diff object type")
+        path = required_text(item.get("path"), "pipeline file path")
+        if path in expected:
+            raise ValueError(f"duplicate pipeline diff path: {path}")
+        expected.add(path)
+    seen, unverified, errors = set(), set(), []
+    for entry in ledger["entries"]:
+        classification = entry["classification"]
+        if classification not in {"user-facing", "excluded", "unverified"}:
+            raise ValueError("unsupported pipeline classification")
+        required_text(entry.get("reason"), "pipeline classification reason")
+        if classification != "unverified":
+            required_text(entry.get("evidence"), "pipeline classification evidence")
+        paths = entry["paths"]
+        if not isinstance(paths, list) or not paths:
+            raise ValueError("pipeline ledger entry requires file paths")
+        for path in paths:
+            if path not in expected:
+                errors.append(f"out-of-range pipeline path: {path}")
+            if path in seen:
+                errors.append(f"multiply accounted pipeline path: {path}")
+            seen.add(path)
+            if classification == "unverified":
+                unverified.add(path)
+    missing = sorted(expected - seen)
+    errors.extend(f"unaccounted pipeline path: {path}" for path in missing)
+    return {"baseCommit": diff["baseCommit"], "targetCommit": diff["targetCommit"],
+            "file_count": len(expected), "unaccounted_paths": missing,
+            "unverified_paths": sorted(unverified), "errors": errors,
+            "complete": not errors and not unverified}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     packages = commands.add_parser("packages", help="compare two explicit Azure artifact inventories")
     packages.add_argument("--baseline", required=True, type=Path)
     packages.add_argument("--target", required=True, type=Path)
+    exports = commands.add_parser("exports", help="supplementary final NEVRA exports; never manifest proof")
+    exports.add_argument("--baseline", required=True, type=Path)
+    exports.add_argument("--target", required=True, type=Path)
+    render = commands.add_parser("render-packages", help="render a public-safe package comparison excerpt")
+    render.add_argument("--comparison", required=True, type=Path)
+    render.add_argument("--template", type=Path,
+                        help="public draft template with one standalone {{PACKAGE_COMPARISON}}")
+    pipeline = commands.add_parser("pipeline", help="account for every endpoint-diff file privately")
+    pipeline.add_argument("--diff", required=True, type=Path)
+    pipeline.add_argument("--accounting", required=True, type=Path)
     parity = commands.add_parser("parity", help="compare AMD64/ARM64 package EVRs in one inventory")
     parity.add_argument("--inventory", required=True, type=Path)
     commits = commands.add_parser("commits", help="inventory every commit, optionally check a draft ledger")
@@ -413,7 +601,18 @@ def main():
     commits.add_argument("--notes", type=Path)
     args = parser.parse_args()
     try:
-        if args.command in {"packages", "parity"}:
+        if args.command == "render-packages":
+            result = read_json(args.comparison)
+            template = args.template.read_text(encoding="utf-8") if args.template else None
+            print(render_packages(result, template), end="")
+            return 0 if result["comparison_complete"] else 1
+        if args.command == "pipeline":
+            result = check_pipeline(args.diff, args.accounting)
+            success = result["complete"]
+        elif args.command == "exports":
+            result = compare_packages(args.baseline, args.target, source="rpm-export")
+            success = False
+        elif args.command in {"packages", "parity"}:
             result = (compare_packages(args.baseline, args.target) if args.command == "packages"
                       else compare_architectures(args.inventory))
             success = result["comparison_complete"]
