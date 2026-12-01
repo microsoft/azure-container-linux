@@ -1,3 +1,3 @@
 # DO NOT MERGE
 
-Temporary Markdown-only PR path-filter probe.
+Markdown-only retest after saved trigger filters (revision 7).
