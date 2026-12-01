@@ -34,6 +34,9 @@ runcon() {
             echo 'runcon: probe executable: Permission denied' >&2
             return 1
         fi
+        if [[ "${CONTEXT_STATUS:-0}" -ne 0 ]]; then
+            return "$CONTEXT_STATUS"
+        fi
         printf '%s\n' "${PROCESS_CONTEXT:-system_u:system_r:container_t:s0}"
     elif [[ "${READ_RESULT:-denied}" == denied ]]; then
         printf 'cat: %s: Permission denied\n' "$2" >&2
@@ -65,6 +68,11 @@ CONTEXT_ERROR=true
 export CONTEXT_ERROR
 check_case 'failed domain entry reports error' 1 'runcon: probe executable: Permission denied'
 unset CONTEXT_ERROR
+CONTEXT_STATUS=139
+DMESG_LOG='acl-selinux-cat[2213]: segfault at 0'
+export CONTEXT_STATUS DMESG_LOG
+check_case 'segfault reports kernel diagnostic' 1 'acl-selinux-cat[2213]: segfault at 0'
+unset CONTEXT_STATUS DMESG_LOG
 READ_RESULT=allowed
 export READ_RESULT
 check_case 'unexpectedly allowed read fails' 1 'Confined read was not denied as expected'

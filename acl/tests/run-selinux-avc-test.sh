@@ -143,11 +143,13 @@ check_enforced_denial() (
 
     # The confined process must be able to write both redirected streams.
     chcon -t container_file_t "$context_file" "$error_file"
-    if ! runcon -u system_u -r system_r -t container_t -l s0 -- "$executable" /proc/self/attr/current >"$context_file" 2>"$error_file"; then
-        echo "❌ FAILED: Cannot enter the confined container_t domain"
+    status=0
+    runcon -u system_u -r system_r -t container_t -l s0 -- "$executable" /proc/self/attr/current >"$context_file" 2>"$error_file" || status=$?
+    if [ "$status" -ne 0 ]; then
+        echo "❌ FAILED: Cannot enter the confined container_t domain (exit $status)"
         cat "$error_file"
         cat "$context_file"
-        dmesg | grep -E 'avc:[[:space:]]+denied' | tail -n 10 || true
+        dmesg | grep -Ei 'avc:[[:space:]]+denied|segfault|trap|runcon|acl-selinux-cat' | tail -n 20 || true
         return 1
     fi
     context=$(cat "$context_file")
