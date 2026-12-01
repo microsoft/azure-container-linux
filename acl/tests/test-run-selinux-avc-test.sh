@@ -44,7 +44,7 @@ crictl() {
         logs)
             printf '%s\n' "${PROCESS_CONTEXT:-system_u:system_r:container_t:s0:c123,c456}"
             if [[ "${READ_EXIT:-1}" -ne 0 ]]; then
-                printf 'cat: /acl-selinux-denial: %s\n' "${READ_ERROR:-Permission denied}"
+                printf 'cat: /acl-selinux-denial: %s\n' "${READ_ERROR:-Permission denied}" >&2
             fi
             ;;
         stop|rm|stopp|rmp) return 0 ;;
