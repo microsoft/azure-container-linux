@@ -282,6 +282,8 @@ Prefer its `--template <local-template.md>` mode: put one standalone
 the rendered whole draft to a new file. This inserts every transition and
 coverage caveat without the agent accidentally omitting lines while copying
 an excerpt. Never rerender over a maintainer-reviewed draft.
+Retain its component-availability summary too: additions/removals remain
+significant even when a verified sysext export has no unique packages.
 Keep provenance in one comparison-scope note, not repetitive "RPM build export"
 suffixes on component headings or entries. Use plain **OS image** and individual
 sysext headings for either evidence kind; the mandatory scope note still

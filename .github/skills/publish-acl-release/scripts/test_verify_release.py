@@ -359,6 +359,36 @@ class ExportAndRenderingTests(EvidenceTests):
         with self.assertRaisesRegex(ValueError, "no RPM"):
             verify.read_rpm_export(path, "AMD64")
 
+    def test_empty_export_component_additions_and_removals_remain_visible(self):
+        os_inventory = self.exports("same", "1")
+        before_entries = verify.read_json(os_inventory)["artifacts"]
+        path = self.directory / "empty.txt"
+        path.write_text("", encoding="utf-8")
+        available = self.artifact(path, component="containerd")
+        available.update(provenance="final-rpm-export",
+                         evidence="verified empty unique-package export")
+        absent = {"architecture": "AMD64", "component": "containerd",
+                  "status": "not-built", "reason": "verified absent component"}
+        arm_absent = {**absent, "architecture": "ARM64"}
+        absent_inventory = self.inventory("absent.json", before_entries + [absent, arm_absent])
+        present_inventory = self.inventory("present.json", before_entries + [available, arm_absent])
+        for before, after, status, word in (
+                (absent_inventory, present_inventory, "added-component", "added"),
+                (present_inventory, absent_inventory, "removed-component", "removed")):
+            with self.subTest(status=status):
+                result = verify.compare_packages(before, after, source="rpm-export")
+                component = next(entry for entry in result["components"]
+                                 if entry["component"] == "containerd"
+                                 and entry["architecture"] == "AMD64")
+                self.assertEqual(component["status"], status)
+                self.assertEqual(component["changes"], [])
+                self.assertTrue(result["inventory_comparison_complete"])
+                self.assertFalse(result["comparison_complete"])
+                text = verify.render_packages(result)
+                self.assertIn(f"`containerd`: {word} (AMD64)", text)
+                self.assertIn("**Comparison coverage:**", text)
+                self.assertNotIn("### `containerd` sysext", text)
+
     def test_supplementary_scope_is_centralized_without_suffixing_component_headings(self):
         result = verify.compare_packages(self.exports("before", "1"),
                                          self.exports("after", "2"), source="rpm-export")
@@ -453,7 +483,7 @@ class AccountingMarkdownTests(EvidenceTests):
 
     def check_notes(self, text):
         notes = self.directory / "notes.md"
-        notes.write_text(text, encoding="utf-8")
+        notes.write_text(text, encoding="utf-8", newline="")
         return verify.check_accounting(self.inventory, self.ledger, notes)
 
     def test_normal_draft_and_multiple_links_remain_supported(self):
@@ -542,6 +572,30 @@ class AccountingMarkdownTests(EvidenceTests):
         outside_definition = (
             f"[extra]: {self.extra_url}\n\n" + self.heading + self.bullet + "- Extra. [commit][extra]\n")
         self.assertFalse(self.check_notes(outside_definition)["complete"])
+
+    def test_multiline_reference_definitions_fail_closed_across_the_whole_draft(self):
+        for definition in (
+                "[hidden\nlabel]: https://example.com\n\n",
+                "[hidden\n]: https://example.com\n\n",
+                "[hidden]\n: https://example.com\n\n",
+                "[`hidden`]: https://example.com\n\n",
+                "[a `b`]: https://example.com\n\n",
+                "> [`hidden`\n]: https://example.com\n\n",
+                "- [hidden\nlabel]: https://example.com\n\n",
+                "[hidden\nlabel]: https://example.com \"\n"
+                + self.heading.replace("\n\n", "\n") + self.bullet + "\"\n"):
+            for newline in ("\n", "\r\n", "\r"):
+                with self.subTest(definition=definition, newline=repr(newline)):
+                    text = definition
+                    if "## Pull requests and commits" not in text:
+                        text += self.heading + self.bullet
+                    result = self.check_notes(text.replace("\n", newline))
+                    self.assertFalse(result["complete"])
+                    self.assertTrue(any("reference definitions" in error
+                                        for error in result["errors"]))
+        self.assertTrue(self.check_notes(
+            "## Packages\n\nA package code span: `[label]: value`.\n\n"
+            + self.heading + self.bullet)["complete"])
 
     def test_code_and_escaped_markdown_cannot_fake_visible_inventory(self):
         for text in (

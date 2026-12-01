@@ -297,6 +297,7 @@ def render_packages(result, template=None):
                   "exports, not os-manifests or verified manifest-generation inputs. They do "
                   "not verify shipped package contents, sysext inclusion, or payload equality.", ""]
     missing, unchanged, not_built = [], defaultdict(list), defaultdict(list)
+    availability = defaultdict(list)
     changes = defaultdict(lambda: defaultdict(set))
     for entry in object_array(result["components"], "comparison components"):
         component, arch, status = entry["component"], entry["architecture"], entry["status"]
@@ -312,6 +313,8 @@ def render_packages(result, template=None):
             unchanged[component].append(arch)
         elif status not in {"changed", "added-component", "removed-component"}:
             raise ValueError(f"unsupported comparison status: {status}")
+        if status in {"added-component", "removed-component"}:
+            availability[(component, status.removesuffix("-component"))].append(arch)
         for change in object_array(entry["changes"], "package changes"):
             name, before, after = change["package"], change["before"], change["after"]
             if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.+-]*", name):
@@ -327,6 +330,10 @@ def render_packages(result, template=None):
         lines += ["**Explicit component absence:** " + "; ".join(
             f"`{name}` ({', '.join(sorted(arches))})"
             for name, arches in sorted(not_built.items())) + ".", ""]
+    if availability:
+        lines += ["**Component availability changes:** " + "; ".join(
+            f"`{name}`: {status} ({', '.join(sorted(arches))})"
+            for (name, status), arches in sorted(availability.items())) + ".", ""]
     if unchanged:
         label = ("Images without package changes" if source == "manifest"
                  else "Package inventories without version changes")
@@ -431,13 +438,14 @@ def accounting_references(text):
     """Validate a narrow Markdown grammar instead of guessing at rendered visibility."""
     errors = []
     lines = re.split(r"\r\n|\r|\n", text)
+    without_code_lines = [re.sub(r"`[^`\r\n]+`", "", line) for line in lines]
+    if re.search(r"\[[^\[\]]*\][ \t]*(?:\n[ \t]*)?:", "\n".join(without_code_lines)):
+        errors.append("unsupported Markdown: no reference definitions, including multiline labels/colons")
     # These constructs can hide a heading/bullet or change link interpretation
     # across section boundaries. Reject them throughout the public draft.
-    for number, line in enumerate(lines, 1):
-        without_code = re.sub(r"`[^`\r\n]+`", "", line)
+    for number, (line, without_code) in enumerate(zip(lines, without_code_lines), 1):
         if ("<" in line or "\\" in line or "`" in without_code
-                or re.match(r"^(?: {4}|\t)\s*\S|^\s*(?:`{3,}|~{3,})", line)
-                or re.match(r"^ {0,3}\[[^]]+\]:", line)):
+                or re.match(r"^(?: {4}|\t)\s*\S|^\s*(?:`{3,}|~{3,})", line)):
             errors.append(f"unsupported Markdown at notes line {number}: "
                           "no HTML/autolinks, escapes, block/multiline code, or reference definitions")
         heading = re.fullmatch(r"( {0,3})(#{1,6})([ \t]+|$)(.*)", line)

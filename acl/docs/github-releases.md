@@ -326,6 +326,9 @@ within their component, includes additions/removals, and distinguishes missing
 coverage from unchanged manifests or unchanged build exports. It retains the
 mandatory supplementary-evidence warning for exports. Its exit code reflects
 the comparison's strict completeness (0/1); malformed input is exit 2.
+An explicit **Component availability changes** summary retains additions and
+removals even when a verified sysext export contains no unique packages.
+It describes the supplied inventory, not proof of stock-image inclusion.
 This warning is centralized in one **Comparison coverage** note. Component
 headings remain **OS image** and individual sysext names for either evidence
 kind, without repeated "RPM build export" suffixes. The weaker unchanged-summary
@@ -410,6 +413,8 @@ are unsupported in this section and fail accounting rather than being ignored.
 To keep headings and bullets unambiguously visible, the **entire public
 draft** must be free of HTML (including HTML comments), angle-bracket autolinks,
 backslash escapes, reference-link definitions, and fenced/indented code blocks.
+Definition-like `[label]:` syntax is rejected throughout the draft, including
+labels or colons split across physical lines and definitions inside containers.
 Outside the inventory section, single-backtick code spans are supported only
 when opened and closed on the same line, for example package names/versions
 in **Packages**. Unsupported syntax or duplicate inventory headings produces
