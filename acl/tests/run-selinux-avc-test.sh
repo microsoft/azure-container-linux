@@ -156,7 +156,7 @@ check_enforced_denial() (
         return 1
     }
     cri() {
-        crictl --timeout 120 "$@"
+        crictl --timeout 120s "$@"
     }
     cleanup_probe() {
         local exit_status=$? cleanup_status=0
@@ -193,7 +193,7 @@ check_enforced_denial() (
 
     image='mcr.microsoft.com/azurelinux/base/nginx:1'
     for attempt in 1 2 3; do
-        if timeout 300 crictl --timeout 300 pull "$image" > /dev/null; then
+        if timeout 300 crictl --timeout 300s pull "$image" > /dev/null; then
             break
         fi
         if [ "$attempt" -eq 3 ]; then
