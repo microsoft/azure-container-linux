@@ -239,6 +239,33 @@ link in a single-line bullet under `## Pull requests and commits`. References
 in that section must also appear in the ledger, without repeated public
 references or repeated ledger entries for one reference. Direct
 commit URLs must match their ledger SHA. Empty ranges use `"entries": []`.
+
+The checker deliberately accepts a **restricted Markdown grammar**, not
+arbitrary rendered Markdown. Use exactly one top-level
+`## Pull requests and commits` heading. The inventory ends at the next
+level-one or level-two heading (or end of file). Within it, use unindented,
+single-line `- ` bullets with plain-text descriptions and nonempty inline
+links such as `[PR #123](https://github.com/microsoft/azure-container-linux/pull/123)`.
+Each bullet must contain at least one canonical public ACL PR/commit link;
+multiple distinct links in a bullet are supported. Both directions of
+accounting use the same parsed destinations. Plain introductory paragraphs
+and an optional inline ACL `/compare/` link are supported, but source links
+must be in inventory bullets. Other link destinations, bare URLs, images,
+reference-style links, inline code, escapes, nested lists, and task checkboxes
+are unsupported in this section and fail accounting rather than being ignored.
+
+To keep headings and bullets unambiguously visible, the **entire public
+draft** must be free of HTML (including HTML comments), angle-bracket autolinks,
+backslash escapes, reference-link definitions, and fenced/indented code blocks.
+Outside the inventory section, single-backtick code spans are supported only
+when opened and closed on the same line, for example package names/versions
+in **Packages**. Unsupported syntax or duplicate inventory headings produces
+explicit accounting errors and exit **1**, never `complete: true`.
+These restrictions apply only to the public release draft, not this guide,
+the PR description, or the separate private evidence note. If a reviewed
+draft needs reformatting to pass, preserve its substantive edits and obtain
+renewed approval before publication.
+
 The tool checks exact ledger coverage and reference presence, **not** the
 truth of PR membership, affiliation, prose, or links' network availability.
 Those remain evidence-based agent/maintainer checks. Repeat these commands

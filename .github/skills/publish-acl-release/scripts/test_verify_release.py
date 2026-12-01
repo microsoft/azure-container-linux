@@ -199,6 +199,104 @@ class ReleaseTests(EvidenceTests):
         self.assertEqual(len(result["components"][0]["differences"]), 1)
 
 
+class AccountingMarkdownTests(EvidenceTests):
+    def setUp(self):
+        super().setUp()
+        self.sha = "a" * 40
+        self.url = f"https://github.com/microsoft/azure-container-linux/commit/{self.sha}"
+        self.extra_url = "https://github.com/microsoft/azure-container-linux/commit/" + "f" * 40
+        self.inventory = {"commits": [{"sha": self.sha}]}
+        self.ledger = self.write_json("ledger.json", {
+            "entries": [{"reference": self.url, "commits": [self.sha]}]})
+        self.heading = "## Pull requests and commits\n\n"
+        self.bullet = f"- A. ([commit]({self.url}))\n"
+
+    def check_notes(self, text):
+        notes = self.directory / "notes.md"
+        notes.write_text(text, encoding="utf-8")
+        return verify.check_accounting(self.inventory, self.ledger, notes)
+
+    def test_normal_draft_and_multiple_links_remain_supported(self):
+        pr_url = "https://github.com/microsoft/azure-container-linux/pull/123"
+        self.write_json("ledger.json", {"entries": [
+            {"reference": self.url, "commits": [self.sha]},
+            {"reference": pr_url, "commits": ["b" * 40]}]})
+        self.inventory["commits"].append({"sha": "b" * 40})
+        notes = (
+            "# Azure Container Linux 1.0\n\n## Packages\n\n"
+            "### `containerd` sysext\n\n- `kernel`: `1-1` -> `2-1` (AMD64).\n\n"
+            + self.heading + "Source-development range, not a shipped comparison.\n\n"
+            + self.bullet.rstrip("\n") + f" ([PR #123]({pr_url}))\n\n"
+            "**Compare:** [Changes since 1.0]"
+            "(https://github.com/microsoft/azure-container-linux/compare/old...new)\n")
+        self.assertTrue(self.check_notes(notes)["complete"])
+        self.assertTrue(self.check_notes(notes.replace("\n", "\r\n"))["complete"])
+
+    def test_html_comments_cannot_hide_bullets_or_heading(self):
+        for text in (
+            self.heading + "<!--\n" + self.bullet + "-->\n",
+            "<!--\n" + self.heading + self.bullet + "-->\n",
+            self.heading + self.bullet.replace("A.", "<!-- A. -->"),
+        ):
+            with self.subTest(text=text):
+                result = self.check_notes(text)
+                self.assertFalse(result["complete"])
+                self.assertTrue(any("unsupported Markdown" in error for error in result["errors"]))
+
+    def test_extra_autolinks_reference_links_and_bare_urls_fail_closed(self):
+        for extra in (
+            f"- Extra. <{self.extra_url}>\n",
+            f"- Extra. [commit][extra]\n\n[extra]: {self.extra_url}\n",
+            f"- Extra. [extra][]\n\n[extra]: {self.extra_url}\n",
+            f"- Extra. [extra]\n\n[extra]: {self.extra_url}\n",
+            f"- Extra. {self.extra_url}\n",
+            "- Extra. www.github.com/microsoft/azure-container-linux/commit/" + "f" * 40 + "\n",
+            f"- Extra. <{self.url}>\n",
+            f"- Extra. [same][extra]\n\n[extra]: {self.url}\n",
+        ):
+            with self.subTest(extra=extra):
+                self.assertFalse(self.check_notes(self.heading + self.bullet + extra)["complete"])
+        outside_definition = (
+            f"[extra]: {self.extra_url}\n\n" + self.heading + self.bullet + "- Extra. [commit][extra]\n")
+        self.assertFalse(self.check_notes(outside_definition)["complete"])
+
+    def test_code_and_escaped_markdown_cannot_fake_visible_inventory(self):
+        for text in (
+            self.heading + "```\n" + self.bullet + "```\n",
+            "~~~md\n" + self.heading + self.bullet + "~~~\n",
+            self.heading + "    " + self.bullet,
+            self.heading + "     " + self.bullet,
+            self.heading + "- `" + self.bullet[2:].rstrip() + "`\n",
+            self.heading + self.bullet.replace("[commit]", r"\[commit]"),
+            self.heading + self.bullet.replace("[commit]", "![commit]"),
+            self.heading + self.bullet.replace("[commit]", "[`commit`]"),
+            self.heading + self.bullet.replace("[commit]", "[commit][label]\n\n[label]:"),
+            "`unclosed\n" + self.heading + self.bullet + "`\n",
+        ):
+            with self.subTest(text=text):
+                self.assertFalse(self.check_notes(text)["complete"])
+
+    def test_source_links_must_be_visible_once_in_one_section(self):
+        for text in (
+            self.heading + self.bullet + self.bullet,
+            self.heading + self.bullet + self.heading + self.bullet,
+            self.heading + self.bullet + f"- Extra. [commit]({self.extra_url})\n",
+            self.heading + self.bullet.replace("- ", "", 1),
+            self.heading + self.bullet.replace("[commit]", "[   ]"),
+            self.heading + self.bullet.replace("[commit]", "[ ]"),
+            self.heading + self.bullet.replace("- A.", "- [ ] A."),
+            self.heading + self.bullet.replace("- A.", "- - A."),
+            self.heading + self.bullet.replace("- A.", "- 1. A."),
+            self.heading + self.bullet.replace("- A.", "> - A."),
+            self.heading + self.bullet.replace("https://github.com", "https://GitHub.com"),
+        ):
+            with self.subTest(text=text):
+                self.assertFalse(self.check_notes(text)["complete"])
+        # A later section cannot provide the missing inventory entry.
+        self.assertFalse(self.check_notes(
+            self.heading + "## Other section\n\n" + self.bullet)["complete"])
+
+
 class CommitTests(EvidenceTests):
     def setUp(self):
         super().setUp()
@@ -299,6 +397,21 @@ class CommitTests(EvidenceTests):
         verify.git(self.directory, "clone", "--depth=1", self.repo.as_uri(), str(clone))
         with self.assertRaisesRegex(ValueError, "non-shallow"):
             verify.commit_inventory(clone, "HEAD", "HEAD")
+
+    def test_unsupported_notes_markdown_fails_the_cli_accounting_check(self):
+        sha = self.commit("a", "A")
+        url = f"https://github.com/microsoft/azure-container-linux/commit/{sha}"
+        ledger = self.write_json("ledger.json", {"entries": [{"commits": [sha], "reference": url}]})
+        notes = self.directory / "notes.md"
+        notes.write_text(
+            f"## Pull requests and commits\n\n<!--\n- A. ([commit]({url}))\n-->\n",
+            encoding="utf-8")
+        process = self.cli("commits", "--repository", self.repo, "--baseline", self.baseline,
+                           "--target", sha, "--accounting", ledger, "--notes", notes)
+        self.assertEqual(process.returncode, 1, process.stderr)
+        accounting = json.loads(process.stdout)["accounting"]
+        self.assertFalse(accounting["complete"])
+        self.assertTrue(any("unsupported Markdown" in error for error in accounting["errors"]))
 
 
 if __name__ == "__main__":

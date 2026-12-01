@@ -310,7 +310,13 @@ because its number appears in a message. After writing the public draft, rerun
 the `commits` command with the same range plus
 `--accounting <accounting.json> --notes <public-draft.md>`.
 Resolve every missing, repeated, or out-of-range SHA and missing single-line
-inventory reference before review. The checker verifies coverage and links,
+inventory reference before review. Follow the guide's **restricted Markdown
+grammar**: plain single-line `- ` inventory bullets and canonical inline
+PR/commit links, not code, images, autolinks, or reference-style links. Keep
+HTML/comments, code blocks, escapes, and reference definitions out of the
+entire public draft; single-line package code spans remain supported outside
+the inventory. Unsupported syntax fails accounting instead of being silently
+ignored. The checker verifies coverage and links,
 not PR membership or the accuracy of the prose. An approved initial release
 uses only its explicitly approved source-development range; do not invent a
 baseline just to run the checker.

@@ -297,27 +297,79 @@ def commit_inventory(repository, baseline, target):
     return {"baseline": baseline, "target": target, "commit_count": count, "commits": commits}
 
 
+PUBLIC_SOURCE_REFERENCE = re.compile(
+    r"https://github\.com/microsoft/azure-container-linux/"
+    r"(?:pull/[1-9][0-9]*|commit/(?P<sha>[0-9a-f]{40}|[0-9a-f]{64}))"
+)
+
+
+def accounting_references(text):
+    """Validate a narrow Markdown grammar instead of guessing at rendered visibility."""
+    errors = []
+    lines = text.splitlines()
+    # These constructs can hide a heading/bullet or change link interpretation
+    # across section boundaries. Reject them throughout the public draft.
+    for number, line in enumerate(lines, 1):
+        without_code = re.sub(r"`[^`\r\n]+`", "", line)
+        if ("<" in line or "\\" in line or "`" in without_code
+                or re.match(r"^(?: {4}|\t)\s*\S|^\s*(?:`{3,}|~{3,})", line)
+                or re.match(r"^ {0,3}\[[^]]+\]:", line)):
+            errors.append(f"unsupported Markdown at notes line {number}: "
+                          "no HTML/autolinks, escapes, block/multiline code, or reference definitions")
+    headings = [index for index, line in enumerate(lines)
+                if re.fullmatch(r"## Pull requests and commits[ \t]*", line)]
+    if len(headings) != 1:
+        errors.append("notes require exactly one '## Pull requests and commits' heading")
+    if errors:
+        return [], errors
+    start = headings[0] + 1
+    end = next((index for index in range(start, len(lines))
+                if re.match(r"^#{1,2}(?:\s|$)", lines[index])), len(lines))
+    inline_link = re.compile(
+        r"\[([^\[\]`\\<>!&\r\n]+)\]\((https://[^\s()<>`\\]+)\)"
+    )
+    references = []
+    for index in range(start, end):
+        line = lines[index]
+        if not line.strip():
+            continue
+        bullet = line.startswith("- ")
+        content = line[2:] if bullet else line
+        links = list(inline_link.finditer(content))
+        remainder = inline_link.sub("", content)
+        if (re.search(r"[\[\]`\\<>&!]|https?://|www\.", remainder, flags=re.IGNORECASE)
+                or content[:1].isspace()
+                or re.match(r"^(?:#{1,6}|[>*+~-]|[0-9]+[.)])(?:\s|$)", content)):
+            errors.append(f"unsupported Markdown at notes line {index + 1}: "
+                          "use plain text and inline links in flat '- ' inventory bullets")
+        source_links = []
+        for link in links:
+            label, destination = link.groups()
+            if not label.strip():
+                errors.append(f"empty link label at notes line {index + 1}")
+            if PUBLIC_SOURCE_REFERENCE.fullmatch(destination):
+                if not bullet:
+                    errors.append(f"source reference outside an inventory bullet: {destination}")
+                source_links.append(destination)
+            elif not re.fullmatch(
+                    r"https://github\.com/microsoft/azure-container-linux/compare/[A-Za-z0-9_.%/-]+",
+                    destination):
+                errors.append(f"unsupported inventory link destination: {destination}")
+        if bullet and not source_links:
+            errors.append(f"inventory bullet lacks a canonical source reference at notes line {index + 1}")
+        references.extend(source_links)
+    return references, errors
+
+
 def check_accounting(inventory, ledger, notes):
     expected = {commit["sha"] for commit in inventory["commits"]}
     seen = set()
-    errors = []
-    text = Path(notes).read_text(encoding="utf-8")
-    heading = re.search(r"^## Pull requests and commits[ \t]*\r?$", text, flags=re.MULTILINE)
-    section = re.split(r"\n## ", text[heading.end():], maxsplit=1)[0] if heading else ""
-    if not heading:
-        errors.append("notes lack '## Pull requests and commits'")
-    public_references = re.findall(
-        r"\]\((https://github\.com/microsoft/azure-container-linux/(?:pull|commit)/[^)\s]+)\)",
-        section,
-    )
+    public_references, errors = accounting_references(Path(notes).read_text(encoding="utf-8"))
     ledger_references = set()
     entries = read_json(ledger)["entries"]
     for entry in entries:
         reference = required_text(entry.get("reference"), "public accounting reference")
-        match = re.fullmatch(
-            r"https://github\.com/microsoft/azure-container-linux/(pull/[1-9][0-9]*|commit/([0-9a-f]{40}|[0-9a-f]{64}))",
-            reference,
-        )
+        match = PUBLIC_SOURCE_REFERENCE.fullmatch(reference)
         if not match:
             raise ValueError(f"not a canonical public ACL PR/commit URL: {reference}")
         if reference in ledger_references:
@@ -326,10 +378,9 @@ def check_accounting(inventory, ledger, notes):
         shas = entry["commits"]
         if not isinstance(shas, list) or not shas:
             raise ValueError(f"{reference}: expected a nonempty commit list")
-        if match[2] and shas != [match[2]]:
+        if match["sha"] and shas != [match["sha"]]:
             errors.append(f"direct commit reference does not match its ledger SHA: {reference}")
-        if not any(line.startswith("- ") and f"]({reference})" in line
-                   for line in section.splitlines()):
+        if reference not in public_references:
             errors.append(f"reference missing from a single-line inventory bullet: {reference}")
         for sha in shas:
             if sha not in expected:
