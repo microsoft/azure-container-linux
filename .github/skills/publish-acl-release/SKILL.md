@@ -200,9 +200,23 @@ unavailable. For `PipelineArtifact` storage, use
 guide: it reads the small root file index, then retrieves selected evidence
 by blob `fileId`. The lack of a file filter in a whole-artifact downloader
 does not establish that individual files are inaccessible. The script does
-not download VHDs, raw images, filesystem-scanned SBOMs, or unrelated sysexts.
+not download VHDs, filesystem-scanned SBOMs, or unrelated sysexts.
 Keep its indexes, file identities and digests private. Download success does
 not establish publication, finalization or sysext inclusion.
+
+If small exports omit the final manifests, do not stop at NEVRA lists.
+Use the helper's explicit `--filesystems` mode to retrieve only the exact
+`acl_production_update.bin` USR-A filesystem and allowlisted `.raw` sysexts.
+These are GiB-scale downloads; review the index and limits first. Use
+`scripts/extract_manifest.py` on Linux (including WSL) to extract the embedded
+manifest without mounting or executing the filesystem. It supports the final
+OS Btrfs update filesystem and SquashFS sysexts, requires existing `btrfs` and
+`unsquashfs` tools, and validates RPM identities/architecture. Record the
+payload and manifest digests, exact internal path and producer/publication
+mapping privately. An extracted build-payload manifest is not proof that a
+separately exported companion sysext shipped in the stock Azure image.
+Only after these retrieval paths fail should missing final evidence become a
+coverage limitation. Retain the exact error, not a generic incomplete warning.
 
 ### Release-to-release package changes
 
@@ -268,6 +282,10 @@ Prefer its `--template <local-template.md>` mode: put one standalone
 the rendered whole draft to a new file. This inserts every transition and
 coverage caveat without the agent accidentally omitting lines while copying
 an excerpt. Never rerender over a maintainer-reviewed draft.
+Keep provenance in one comparison-scope note, not repetitive "RPM build export"
+suffixes on component headings or entries. Use plain **OS image** and individual
+sysext headings for either evidence kind; the mandatory scope note still
+distinguishes supplementary inventories from verified manifests.
 
 Extend the public **Packages** section after the provenance table with
 **separate subsections for the OS image and individual selected sysexts that
@@ -474,6 +492,13 @@ qualifies):
 ```markdown
 # Azure Container Linux <version>
 
+## Release comparison
+
+This release compares the published <version> Azure image builds with the
+preceding shipped [Azure Container Linux <previous-version>](<public-release-URL>).
+The [ACL source range](<public-compare-URL>) contains <commit-count> commits.
+Package comparison scope and evidence are described under Packages.
+
 ## Highlights
 
 - <A verified, noteworthy user-facing outcome.> ([PR #123](<public PR URL>))
@@ -536,6 +561,10 @@ it is not a previous shipped-release comparison.>
 
 Omit the entire thanks section in the example when no external contributor
 is verified in the stated range.
+Keep the opening Release comparison paragraph in this baseline-to-target style,
+with linked previous release, exact source-range link and verified commit count.
+For an approved initial release, replace it with an explicit initial-release
+introduction and no invented shipped comparison.
 
 Save the draft outside the public repository (for example under a local
 session's files directory) so it cannot accidentally ship as a source

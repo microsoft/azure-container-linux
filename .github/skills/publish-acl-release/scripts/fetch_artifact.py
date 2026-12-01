@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Download small release-evidence files, never a whole PipelineArtifact. Output is PRIVATE."""
+"""Download selected release evidence, never a whole PipelineArtifact. Output is PRIVATE."""
 
 import argparse
 import hashlib
@@ -10,7 +10,7 @@ import shutil
 import subprocess
 import sys
 
-from verify_release import read_json, selected_component
+from verify_release import object_array, read_json, require_array, require_object, selected_component
 
 
 def evidence_component(filename):
@@ -34,11 +34,29 @@ def file_id(value):
     return value
 
 
-def select_files(manifest, max_file_bytes, max_total_bytes):
-    if manifest.get("manifestFormat") != "1.1.0" or manifest.get("manifestReferences"):
+def filesystem_component(filename):
+    if filename == "acl_production_update.bin":
+        return "os"
+    if filename.endswith(".raw") and filename[:-4] != "os" and selected_component(filename[:-4]):
+        return filename[:-4]
+    return None
+
+
+def file_sha256(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def select_files(manifest, max_file_bytes, max_total_bytes, *, filesystems=False):
+    require_object(manifest, "artifact manifest")
+    references = require_array(manifest.get("manifestReferences", []), "manifestReferences")
+    if manifest.get("manifestFormat") != "1.1.0" or references:
         raise ValueError("unsupported or referenced artifact manifest; file inventory is incomplete")
     selected, paths, total = [], set(), 0
-    for item in manifest["items"]:
+    for item in object_array(manifest["items"], "artifact items"):
         raw_path = item["path"]
         if not isinstance(raw_path, str) or not raw_path.startswith("/"):
             raise ValueError("expected an absolute artifact-relative path")
@@ -50,10 +68,11 @@ def select_files(manifest, max_file_bytes, max_total_bytes):
         if key in paths:
             raise ValueError("duplicate or case-colliding artifact path")
         paths.add(key)
-        component = evidence_component(path.name)
+        component = (filesystem_component(path.name) if filesystems
+                     else evidence_component(path.name))
         if component is None:
             continue
-        blob = item["blob"]
+        blob = require_object(item["blob"], "artifact blob")
         size = blob["size"]
         if type(size) is not int or size < 0 or size > max_file_bytes:
             raise ValueError(f"{path.name}: evidence file exceeds the size limit or has invalid size")
@@ -79,7 +98,8 @@ def invoke(az, organization, project, build_id, artifact_name, destination, blob
         raise ValueError(f"Azure artifact read failed ({result.returncode}): {result.stderr.strip()}")
 
 
-def fetch(organization, project, build_id, artifact_name, output, max_file_bytes, max_total_bytes):
+def fetch(organization, project, build_id, artifact_name, output, max_file_bytes, max_total_bytes,
+          *, filesystems=False):
     if not re.fullmatch(r"https://dev\.azure\.com/[A-Za-z0-9-]+/?", organization):
         raise ValueError("organization must be an HTTPS dev.azure.com organization URL")
     for value in (project, artifact_name):
@@ -101,15 +121,17 @@ def fetch(organization, project, build_id, artifact_name, output, max_file_bytes
     index = output / "file-index.private.json"
     invoke(az, organization, project, build_id, artifact_name, index,
            file_id(artifact["resource"]["data"]))
-    files = select_files(read_json(index), max_file_bytes, max_total_bytes)
+    files = select_files(read_json(index), max_file_bytes, max_total_bytes,
+                         filesystems=filesystems)
+    if filesystems and not files:
+        raise ValueError("no selected final filesystem payloads in artifact")
     for number, item in enumerate(files):
         # Do not let server paths become filesystem paths or command arguments.
         destination = output / f"{number:03d}-{PurePosixPath(item['artifact_path']).name}"
         invoke(az, organization, project, build_id, artifact_name, destination, item["file_id"])
         if destination.stat().st_size != item["size"]:
             raise ValueError(f"{destination.name}: downloaded size differs from the artifact index")
-        item.update(path=str(destination.resolve()),
-                    sha256=hashlib.sha256(destination.read_bytes()).hexdigest())
+        item.update(path=str(destination.resolve()), sha256=file_sha256(destination))
     return {"organization": organization, "project": project, "build_id": build_id,
             "artifact": artifact_name, "artifact_id": artifact["id"],
             "file_index_sha256": hashlib.sha256(index.read_bytes()).hexdigest(),
@@ -123,12 +145,19 @@ def main():
     parser.add_argument("--build-id", type=int, required=True)
     parser.add_argument("--artifact-name", required=True)
     parser.add_argument("--output-directory", type=Path, required=True)
-    parser.add_argument("--max-file-bytes", type=int, default=16 * 1024 * 1024)
-    parser.add_argument("--max-total-bytes", type=int, default=64 * 1024 * 1024)
+    parser.add_argument("--filesystems", action="store_true",
+                        help="opt in to OS update filesystem and allowlisted raw sysexts (GiB-scale)")
+    parser.add_argument("--max-file-bytes", type=int)
+    parser.add_argument("--max-total-bytes", type=int)
     args = parser.parse_args()
     try:
         result = fetch(args.organization, args.project, args.build_id, args.artifact_name,
-                       args.output_directory, args.max_file_bytes, args.max_total_bytes)
+                       args.output_directory,
+                       args.max_file_bytes if args.max_file_bytes is not None else
+                       (1024 ** 3 if args.filesystems else 16 * 1024 * 1024),
+                       args.max_total_bytes if args.max_total_bytes is not None else
+                       (4 * 1024 ** 3 if args.filesystems else 64 * 1024 * 1024),
+                       filesystems=args.filesystems)
         print(json.dumps(result, indent=2, sort_keys=True))
         return 0
     except (OSError, ValueError, KeyError, TypeError) as error:

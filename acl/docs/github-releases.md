@@ -98,8 +98,17 @@ input or command failure (including Git errors). Package changes and cross-arch
 differences do not themselves cause failure. Exit 0 does **not** establish that
 the artifacts shipped, that the inventory lists every shipped sysext, that the
 packages have a particular origin, or that publication is approved.
+JSON roots and collection/member types are checked explicitly. A mapping is
+not accepted as an empty array, and malformed evidence is exit 2 without a
+traceback, not incomplete coverage (exit 1).
 
 ### Package inventories and comparisons
+
+For a release with a shipped baseline, begin the draft with **Release comparison**:
+identify the published target and linked previous release, link the exact ACL
+source range, and give its inventoried commit count. Keep detailed package
+provenance under **Packages**, not in repetitive component-heading suffixes.
+An initial release must instead state that no shipped comparison applies.
 
 #### Acquire small evidence files first
 
@@ -131,6 +140,46 @@ Verify finalization, publication association, architecture and actual sysext
 inclusion separately. A file's absence from an export is not proof it was not
 built or shipped. Individual-file access may work even when a whole-artifact
 tool has no file filter; try this retrieval before declaring evidence inaccessible.
+
+#### Extract final manifests from exact payloads
+
+Missing standalone manifest exports are not evidence that the final files are
+unavailable. The same file-index API can retrieve just the OS's final USR-A
+filesystem and selected sysext files, without either VHD or whole-artifact ZIP:
+
+```powershell
+python .github/skills/publish-acl-release/scripts/fetch_artifact.py --organization <organization-url> --project <project> --build-id <pinned-build-id> --artifact-name <exact-Azure-artifact> --filesystems --output-directory <new-private-payload-directory> > <private-payload-acquisition.json>
+```
+
+This explicit opt-in selects only `acl_production_update.bin` and allowlisted
+`<sysext>.raw` files, not a full disk image, testing sysext or scanned SBOM.
+It defaults to 1 GiB per file and 4 GiB total; inspect the index/available disk
+space before downloading. Hashes are streamed rather than loading GiB files
+into memory. All original metadata, size/path checks and private-output rules
+still apply. Smaller evidence acquisition remains the default.
+
+On Linux, including an existing WSL distribution on Windows, run:
+
+```bash
+python3 .github/skills/publish-acl-release/scripts/extract_manifest.py --filesystem <local-payload> --component <os-or-sysext-name> --architecture <AMD64-or-ARM64> --output-directory <new-private-manifest-directory> > <private-extraction.json>
+```
+
+The extractor requires `unsquashfs` for SquashFS and `btrfs` for OS Btrfs
+filesystems (`--unsquashfs`/`--btrfs` may select existing tool paths).
+On Windows translate paths with the selected WSL distribution's `wslpath`;
+do not pass Windows paths directly to Linux tools or the reverse.
+It reads only the canonical embedded os-manifest: `share/os-manifests` in the
+OS USR filesystem, or `usr/share/os-manifests` in a sysext. No filesystem is
+mounted, no image binary is executed, and Btrfs restoration includes neither
+links nor unrelated files. Missing tools/files, unsupported filesystems,
+extraction failures, oversized manifests and invalid RPM identities fail with
+exit 2, not empty successful inventories.
+
+Use the extracted bytes as `final-manifest` input to the existing strict
+comparison. Retain both payload and extracted-file digests, internal path,
+producer identity and publication association privately. This closes a missing
+export gap without relabeling NEVRA exports; standalone companion sysext
+publication/inclusion still requires separate evidence.
 
 #### Strict manifest comparison
 
@@ -277,6 +326,11 @@ within their component, includes additions/removals, and distinguishes missing
 coverage from unchanged manifests or unchanged build exports. It retains the
 mandatory supplementary-evidence warning for exports. Its exit code reflects
 the comparison's strict completeness (0/1); malformed input is exit 2.
+This warning is centralized in one **Comparison coverage** note. Component
+headings remain **OS image** and individual sysext names for either evidence
+kind, without repeated "RPM build export" suffixes. The weaker unchanged-summary
+label is **Package inventories without version changes**, not an unchanged-image
+claim.
 This is an excerpt to review under **Packages**, not a whole release or approval.
 To avoid losing transitions while assembling the draft, create a local template
 with exactly one standalone `{{PACKAGE_COMPARISON}}` in its **Packages**

@@ -21,6 +21,21 @@ def manifest(*paths):
 
 
 class FetchTests(unittest.TestCase):
+    def test_filesystem_opt_in_selects_only_final_os_update_and_allowlisted_sysexts(self):
+        index = manifest("/build/acl_production_update.bin", "/build/containerd.raw",
+                         "/build/oem-azure.raw", "/build/nvidia-driver-cuda.raw",
+                         "/build/docker.raw", "/build/lisa-testing.raw",
+                         "/build/acl_production_azure_image.vhd",
+                         "/build/acl_production_image.bin", "/build/os.raw",
+                         "/build/acl_production_image_packages.txt")
+        selected = fetch.select_files(index, 100, 100, filesystems=True)
+        self.assertEqual({entry["component"] for entry in selected},
+                         {"os", "containerd", "oem-azure", "nvidia-driver-cuda"})
+        self.assertEqual(len(selected), 4)
+        with self.assertRaisesRegex(ValueError, "total"):
+            fetch.select_files(index, 100, 20, filesystems=True)
+        self.assertEqual(len(fetch.select_files(index, 100, 100)), 1)
+
     def test_selects_final_evidence_not_payloads_scanned_sboms_or_excluded_sysexts(self):
         index = manifest("/build/acl_production_image_packages.txt",
                          "/build/package-manifest.containerd.spdx.json",
@@ -55,6 +70,10 @@ class FetchTests(unittest.TestCase):
         malformed["manifestReferences"] = []
         malformed["items"][0]["blob"]["id"] = "../wrong"
         cases.append(malformed)
+        cases.extend([[], {"manifestFormat": "1.1.0", "items": {}},
+                      {"manifestFormat": "1.1.0", "items": [None]},
+                      {"manifestFormat": "1.1.0", "items": [
+                          {"path": "/acl_production_image_packages.txt", "blob": None}]}])
         for index in cases:
             with self.subTest(index=index), self.assertRaises(ValueError):
                 fetch.select_files(index, 100, 100)

@@ -52,6 +52,66 @@ class EvidenceTests(unittest.TestCase):
                               capture_output=True, text=True, encoding="utf-8", env=env)
 
 
+class JsonShapeTests(EvidenceTests):
+    def assert_invalid(self, *arguments):
+        process = self.cli(*arguments)
+        self.assertEqual(process.returncode, 2, process.stderr)
+        self.assertNotIn("Traceback", process.stderr)
+
+    def test_inventory_roots_and_artifact_collections_require_json_shapes(self):
+        for document in ([], None, 7, "inventory", {"image": "azure", "artifacts": {}},
+                         {"image": "azure", "artifacts": [None]}):
+            with self.subTest(document=document):
+                self.assert_invalid("parity", "--inventory", self.write_json("bad.json", document))
+
+    def test_spdx_objects_arrays_and_purl_strings_are_validated(self):
+        entries = self.os_entries()
+        original = verify.read_json(entries[0]["path"])
+        cases = [[], {**original, "packages": [None]},
+                 {**original, "relationships": [None]},
+                 {**original, "relationships": {}},
+                 {**original, "documentDescribes": {}}]
+        for refs in ([None], {}, [{"referenceType": "purl", "referenceLocator": None}]):
+            document = copy.deepcopy(original)
+            document["packages"][-1]["externalRefs"] = refs
+            cases.append(document)
+        for document in cases:
+            with self.subTest(document=document):
+                entries[0]["path"] = str(self.write_json("malformed.spdx.json", document))
+                self.assert_invalid("parity", "--inventory", self.inventory("bad.json", entries))
+
+    def test_pipeline_mapping_cannot_masquerade_as_empty_file_or_ledger_array(self):
+        diff = {"allChangesIncluded": True, "baseCommit": "a" * 40,
+                "targetCommit": "b" * 40, "changes": []}
+        ledger = {"baseCommit": "a" * 40, "targetCommit": "b" * 40, "entries": []}
+        for changes, entries in (({}, []), ([{"item": None}], []), ([], {}), ([], [None])):
+            with self.subTest(changes=changes, entries=entries):
+                self.assert_invalid("pipeline", "--diff",
+                                    self.write_json("diff.json", {**diff, "changes": changes}),
+                                    "--accounting",
+                                    self.write_json("ledger.json", {**ledger, "entries": entries}))
+
+    def test_renderer_requires_component_and_change_arrays(self):
+        inventory = self.inventory("valid.json", self.os_entries())
+        original = verify.compare_packages(inventory, inventory)
+        malformed = copy.deepcopy(original)
+        malformed["components"][0]["changes"] = {}
+        for document in ({**original, "components": {}}, malformed):
+            with self.subTest(document=document):
+                self.assert_invalid("render-packages", "--comparison",
+                                    self.write_json("bad.json", document))
+
+    def test_accounting_ledger_requires_object_entries_but_allows_empty_arrays(self):
+        notes = self.directory / "notes.md"
+        notes.write_text("## Pull requests and commits\n", encoding="utf-8")
+        for entries in ({}, [None]):
+            with self.subTest(entries=entries), self.assertRaises(ValueError):
+                verify.check_accounting({"commits": []},
+                                        self.write_json("ledger.json", {"entries": entries}), notes)
+        self.assertTrue(verify.check_accounting(
+            {"commits": []}, self.write_json("ledger.json", {"entries": []}), notes)["complete"])
+
+
 class ReleaseTests(EvidenceTests):
     def test_epoch_multiversion_and_metadata_normalization(self):
         before = self.manifest("before.json", [
@@ -238,7 +298,7 @@ class ExportAndRenderingTests(EvidenceTests):
         self.assertEqual(strict.returncode, 2)
         self.assertIn("final manifest provenance required", strict.stderr)
         rendered = verify.render_packages(result)
-        self.assertIn("Supplementary build RPM inventories only", rendered)
+        self.assertIn("**Comparison coverage:**", rendered)
         self.assertIn("not os-manifests", rendered)
         self.assertIn("- `base`: `1-1.azl3` -> `2-1.azl3` (AMD64 and ARM64).", rendered)
         self.assertNotIn(str(self.directory), rendered)
@@ -273,7 +333,7 @@ class ExportAndRenderingTests(EvidenceTests):
         inventory = self.exports("same", "1")
         result = verify.compare_packages(inventory, inventory, source="rpm-export")
         text = verify.render_packages(result)
-        self.assertIn("Build RPM exports without version changes", text)
+        self.assertIn("Package inventories without version changes", text)
         self.assertNotIn("Images without package changes", text)
         result["components"][1].update(status="unverified", changes=[])
         text = verify.render_packages(result)
@@ -298,6 +358,20 @@ class ExportAndRenderingTests(EvidenceTests):
         self.assertEqual(entries[("AMD64", "containerd")][1]["package_count"], 0)
         with self.assertRaisesRegex(ValueError, "no RPM"):
             verify.read_rpm_export(path, "AMD64")
+
+    def test_supplementary_scope_is_centralized_without_suffixing_component_headings(self):
+        result = verify.compare_packages(self.exports("before", "1"),
+                                         self.exports("after", "2"), source="rpm-export")
+        other = copy.deepcopy(result["components"][0])
+        other["component"] = "oem-azure"
+        result["components"].append(other)
+        text = verify.render_packages(result)
+        self.assertEqual(text.count("**Comparison coverage:**"), 1)
+        self.assertIn("not os-manifests or verified manifest-generation inputs", text)
+        self.assertIn("### OS image\n", text)
+        self.assertIn("### `oem-azure` sysext\n", text)
+        self.assertNotIn("build RPM export", text)
+        self.assertFalse(result["comparison_complete"])
 
     def test_template_inserts_the_entire_generated_excerpt_without_touching_other_prose(self):
         inventory = self.exports("same", "1")

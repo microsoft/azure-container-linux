@@ -23,8 +23,24 @@ def required_text(value, label):
     return value
 
 
+def require_object(value, label):
+    if not isinstance(value, dict):
+        raise ValueError(f"{label}: expected a JSON object")
+    return value
+
+
+def require_array(value, label):
+    if not isinstance(value, list):
+        raise ValueError(f"{label}: expected a JSON array")
+    return value
+
+
+def object_array(value, label):
+    return [require_object(item, f"{label} entry") for item in require_array(value, label)]
+
+
 def read_json(path):
-    return json.loads(Path(path).read_text(encoding="utf-8"))
+    return require_object(json.loads(Path(path).read_text(encoding="utf-8")), str(path))
 
 
 def rpmvercmp(left, right):
@@ -106,22 +122,25 @@ def compare_evr_identity(a, b):
 
 def read_manifest(path, architecture):
     raw = path.read_bytes()
-    document = json.loads(raw)
+    document = require_object(json.loads(raw), str(path))
     if document.get("spdxVersion") not in {"SPDX-2.2", "SPDX-2.3"}:
         raise ValueError(f"{path}: expected an SPDX 2.2/2.3 os-manifest")
-    roots = set(document.get("documentDescribes", []))
-    roots.update(r["relatedSpdxElement"] for r in document.get("relationships", [])
+    roots = {required_text(root, "described SPDX ID") for root in
+             require_array(document.get("documentDescribes", []), "documentDescribes")}
+    roots.update(required_text(r["relatedSpdxElement"], "related SPDX ID")
+                 for r in object_array(document.get("relationships", []), "relationships")
                  if r.get("relationshipType") == "DESCRIBES"
                  and r.get("spdxElementId") == document.get("SPDXID"))
     roots.add("SPDXRef-DocumentRoot")
     packages = defaultdict(set)
     count = duplicates = 0
-    for package in document["packages"]:
+    for package in object_array(document["packages"], "packages"):
         name = required_text(package.get("name"), "package name")
         if package.get("SPDXID") in roots or name == "gpg-pubkey":
             continue
         evr = EVR.parse(package.get("versionInfo"))
-        purls = [ref["referenceLocator"] for ref in package.get("externalRefs", [])
+        purls = [required_text(ref["referenceLocator"], "purl locator")
+                 for ref in object_array(package.get("externalRefs", []), "externalRefs")
                  if ref.get("referenceType") == "purl"]
         if len(purls) != 1 or not purls[0].startswith("pkg:rpm/"):
             raise ValueError(f"{path}: {name}: expected one RPM purl")
@@ -185,7 +204,7 @@ def load_inventory(path, *, source="manifest"):
     if document.get("image") != "azure":
         raise ValueError(f"{path}: inventory must identify image as 'azure'")
     entries = {}
-    for item in document["artifacts"]:
+    for item in object_array(document["artifacts"], "artifacts"):
         arch, component = item["architecture"], item["component"]
         if arch not in ARCHITECTURES or not selected_component(component):
             raise ValueError(f"{path}: out-of-scope architecture/component: {arch}/{component}")
@@ -274,12 +293,12 @@ def render_packages(result, template=None):
         raise ValueError("supplementary exports cannot complete os-manifest verification")
     lines = []
     if source == "rpm-export":
-        lines += ["**Supplementary build RPM inventories only:** These are final build NEVRA "
+        lines += ["**Comparison coverage:** These are final build NEVRA "
                   "exports, not os-manifests or verified manifest-generation inputs. They do "
                   "not verify shipped package contents, sysext inclusion, or payload equality.", ""]
     missing, unchanged, not_built = [], defaultdict(list), defaultdict(list)
     changes = defaultdict(lambda: defaultdict(set))
-    for entry in result["components"]:
+    for entry in object_array(result["components"], "comparison components"):
         component, arch, status = entry["component"], entry["architecture"], entry["status"]
         if arch not in ARCHITECTURES or not selected_component(component):
             raise ValueError("invalid architecture/component in comparison")
@@ -293,7 +312,7 @@ def render_packages(result, template=None):
             unchanged[component].append(arch)
         elif status not in {"changed", "added-component", "removed-component"}:
             raise ValueError(f"unsupported comparison status: {status}")
-        for change in entry["changes"]:
+        for change in object_array(entry["changes"], "package changes"):
             name, before, after = change["package"], change["before"], change["after"]
             if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.+-]*", name):
                 raise ValueError("unsupported package name for public Markdown")
@@ -310,14 +329,12 @@ def render_packages(result, template=None):
             for name, arches in sorted(not_built.items())) + ".", ""]
     if unchanged:
         label = ("Images without package changes" if source == "manifest"
-                 else "Build RPM exports without version changes")
+                 else "Package inventories without version changes")
         lines += [f"**{label}:** " + "; ".join(
             f"`{name}` ({', '.join(sorted(arches))})"
             for name, arches in sorted(unchanged.items())) + ".", ""]
     for component in sorted(changes, key=lambda name: (name != "os", name)):
         title = "OS image" if component == "os" else f"`{component}` sysext"
-        if source == "rpm-export":
-            title += " build RPM export"
         lines += [f"### {title}", ""]
         for (name, before, after), arches in sorted(
                 changes[component].items(), key=lambda item: tuple(value or "" for value in item[0])):
@@ -497,7 +514,7 @@ def check_accounting(inventory, ledger, notes):
     seen = set()
     public_references, errors = accounting_references(Path(notes).read_text(encoding="utf-8"))
     ledger_references = set()
-    entries = read_json(ledger)["entries"]
+    entries = object_array(read_json(ledger)["entries"], "accounting entries")
     for entry in entries:
         reference = required_text(entry.get("reference"), "public accounting reference")
         match = PUBLIC_SOURCE_REFERENCE.fullmatch(reference)
@@ -514,6 +531,7 @@ def check_accounting(inventory, ledger, notes):
         if reference not in public_references:
             errors.append(f"reference missing from a single-line inventory bullet: {reference}")
         for sha in shas:
+            sha = required_text(sha, "accounted commit SHA")
             if sha not in expected:
                 errors.append(f"out-of-range commit: {sha}")
             if sha in seen:
@@ -537,8 +555,8 @@ def check_pipeline(diff_path, ledger_path):
                 or ledger.get(key) != diff[key]):
             raise ValueError("pipeline ledger must match the exact diff endpoint SHAs")
     expected = set()
-    for change in diff["changes"]:
-        item = change["item"]
+    for change in object_array(diff["changes"], "pipeline changes"):
+        item = require_object(change["item"], "pipeline item")
         kind = item.get("gitObjectType")
         if kind == "tree":
             continue
@@ -549,7 +567,7 @@ def check_pipeline(diff_path, ledger_path):
             raise ValueError(f"duplicate pipeline diff path: {path}")
         expected.add(path)
     seen, unverified, errors = set(), set(), []
-    for entry in ledger["entries"]:
+    for entry in object_array(ledger["entries"], "pipeline accounting entries"):
         classification = entry["classification"]
         if classification not in {"user-facing", "excluded", "unverified"}:
             raise ValueError("unsupported pipeline classification")
@@ -560,6 +578,7 @@ def check_pipeline(diff_path, ledger_path):
         if not isinstance(paths, list) or not paths:
             raise ValueError("pipeline ledger entry requires file paths")
         for path in paths:
+            path = required_text(path, "accounted pipeline path")
             if path not in expected:
                 errors.append(f"out-of-range pipeline path: {path}")
             if path in seen:
