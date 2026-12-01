@@ -106,7 +106,11 @@ touch "${download_dir}/shim-x64-1-1.x86_64.rpm" \
     "${download_dir}/systemd-boot-unsigned-1-1.x86_64.rpm"
 for package in shim systemd-boot; do
     selected="$(rpm_bootloader_package_file "${work_dir}/disk.img" "${package}" x86_64)"
-    [[ "${selected}" == "${download_dir}/"*x86_64.rpm ]] ||
+    case "${package}" in
+        shim) expected_rpm="shim-x64-1-1.x86_64.rpm" ;;
+        systemd-boot) expected_rpm="systemd-boot-unsigned-1-1.x86_64.rpm" ;;
+    esac
+    [[ "${selected}" == "${download_dir}/${expected_rpm}" ]] ||
         die "Provider lookup must use this image's downloads and target architecture"
 done
 if (rpm_bootloader_package_file "${work_dir}/disk.img" missing x86_64) >/dev/null 2>&1; then
@@ -115,6 +119,10 @@ fi
 touch "${download_dir}/shim-x64-2-1.x86_64.rpm"
 if (rpm_bootloader_package_file "${work_dir}/disk.img" shim x86_64) >/dev/null 2>&1; then
     die "Multiple bootloader providers must fail"
+fi
+rpm() { return 1; }
+if (rpm_bootloader_package_file "${work_dir}/disk.img" shim x86_64) >/dev/null 2>&1; then
+    die "Failed RPM metadata queries must fail selection"
 fi
 unset -f rpm
 

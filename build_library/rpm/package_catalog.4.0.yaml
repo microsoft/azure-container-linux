@@ -120,7 +120,8 @@ packages:
   # Azure Linux 4 ships the container SELinux rules in a separate
   # container-selinux package and splits selinux-policy-targeted out of
   # selinux-policy; 3.0 bundles both into selinux-policy.
-  sys-apps/systemd: systemd systemd-journal-remote libselinux-utils selinux-policy selinux-policy-targeted container-selinux policycoreutils ca-certificates irqbalance
+  # Retain the shared runtime tools selected by the base catalog.
+  sys-apps/systemd: systemd systemd-journal-remote polkit systemd-container bzip2 zstd libselinux-utils selinux-policy selinux-policy-targeted container-selinux policycoreutils ca-certificates irqbalance rsyslog
 
   # Azure Linux 4 splits git into the perl porcelain (git) and the actual
   # binary (git-core).  git-core needs no perl, which the denylist strips
