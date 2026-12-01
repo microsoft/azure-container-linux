@@ -16,7 +16,15 @@ chcon() { :; }
 sleep() { :; }
 timeout() { shift; "$@"; }
 crictl() {
+    [[ "$1" == --timeout ]] || return 1
+    local client_timeout="$2"
+    shift 2
     printf '%s\n' "$*" >> "$CRI_LOG"
+    if [[ "$1" == pull ]]; then
+        [[ "$client_timeout" == 300 ]] || return 1
+    else
+        [[ "$client_timeout" == 120 ]] || return 1
+    fi
     case "$1" in
         pull) return 0 ;;
         runp)

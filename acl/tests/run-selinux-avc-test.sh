@@ -111,16 +111,19 @@ check_enforced_denial() (
         rm -f -- "$file"
         return 1
     }
+    cri() {
+        crictl --timeout 120 "$@"
+    }
     cleanup_probe() {
         local exit_status=$? cleanup_status=0
         trap - EXIT
         if [ -n "$container_id" ]; then
-            crictl stop -t 2 "$container_id" > /dev/null || cleanup_status=1
-            crictl rm "$container_id" > /dev/null || cleanup_status=1
+            cri stop -t 2 "$container_id" > /dev/null || cleanup_status=1
+            cri rm "$container_id" > /dev/null || cleanup_status=1
         fi
         if [ -n "$sandbox_id" ]; then
-            crictl stopp "$sandbox_id" > /dev/null || cleanup_status=1
-            crictl rmp "$sandbox_id" > /dev/null || cleanup_status=1
+            cri stopp "$sandbox_id" > /dev/null || cleanup_status=1
+            cri rmp "$sandbox_id" > /dev/null || cleanup_status=1
         fi
         rm -f -- "$file" "$directory/pod.json" "$directory/container.json" "$directory/probe.log" || cleanup_status=1
         rmdir -- "$directory" || cleanup_status=1
@@ -146,7 +149,7 @@ check_enforced_denial() (
 
     image='mcr.microsoft.com/azurelinux/base/nginx:1'
     for attempt in 1 2 3; do
-        if timeout 300 crictl pull "$image" > /dev/null; then
+        if timeout 300 crictl --timeout 300 pull "$image" > /dev/null; then
             break
         fi
         if [ "$attempt" -eq 3 ]; then
@@ -176,21 +179,21 @@ EOF
                                    selinux_options: {type: "container_t"}}}
     }' > "$container_config"
 
-    sandbox_id=$(crictl runp "$pod_config") || {
+    sandbox_id=$(cri runp "$pod_config") || {
         echo "❌ FAILED: Could not start SELinux probe sandbox"
         return 1
     }
-    container_id=$(crictl create "$sandbox_id" "$container_config" "$pod_config") || {
+    container_id=$(cri create "$sandbox_id" "$container_config" "$pod_config") || {
         echo "❌ FAILED: Could not create SELinux probe container"
         return 1
     }
-    crictl start "$container_id" > /dev/null || {
+    cri start "$container_id" > /dev/null || {
         echo "❌ FAILED: Could not start SELinux probe container"
         return 1
     }
 
     for attempt in {1..30}; do
-        state=$(crictl inspect -o json "$container_id" | jq -er '.status.state') || return 1
+        state=$(cri inspect -o json "$container_id" | jq -er '.status.state') || return 1
         [ "$state" = CONTAINER_EXITED ] && break
         sleep 1
     done
@@ -198,8 +201,8 @@ EOF
         echo "❌ FAILED: SELinux probe container did not exit"
         return 1
     }
-    status=$(crictl inspect -o json "$container_id" | jq -er '.status.exitCode') || return 1
-    logs=$(crictl logs "$container_id" 2>&1) || return 1
+    status=$(cri inspect -o json "$container_id" | jq -er '.status.exitCode') || return 1
+    logs=$(cri logs "$container_id" 2>&1) || return 1
     if ! grep -Eq '^system_u:system_r:container_t:s0(:c[0-9]+(,c[0-9]+)*)?$' <<< "$logs"; then
         echo "❌ FAILED: Probe process did not run as container_t"
         echo "$logs"
