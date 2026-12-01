@@ -28,9 +28,9 @@ crictl() {
     shift 2
     printf '%s\n' "$*" >> "$CRI_LOG"
     if [[ "$1" == pull ]]; then
-        [[ "$client_timeout" == 300 ]] || return 1
+        [[ "$client_timeout" == 300s ]] || return 1
     else
-        [[ "$client_timeout" == 120 ]] || return 1
+        [[ "$client_timeout" == 120s ]] || return 1
     fi
     case "$1" in
         pull) return 0 ;;
