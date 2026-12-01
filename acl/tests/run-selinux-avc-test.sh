@@ -90,15 +90,59 @@ if [ "$EXIT_CODE" -ne 0 ]; then
     exit "$EXIT_CODE"
 fi
 
+[ "$(getenforce)" = "Enforcing" ] || {
+    echo "❌ FAILED: SELinux is not enforcing"
+    exit 1
+}
+
+# The IPE EROFS profile adds a mount-wide context= option that conflicts with
+# CRI's SELinux workload label. Keep scanning AVCs, but defer the CRI probe.
+ipe_active="${ACL_IPE_DIR:-/sys/kernel/security/ipe}/policies/acl_ipe_boot_policy/active"
+if [ -e "$ipe_active" ]; then
+    active=$(cat "$ipe_active") || {
+        echo "❌ FAILED: Could not read IPE policy state"
+        exit 1
+    }
+    case "$active" in
+        0) ;;
+        1)
+            config="${ACL_CONTAINERD_CONFIG_PATH:-/run/containerd/acl-config.toml}"
+            snapshotter=$(containerd --config "$config" config dump | awk '
+                {
+                    gsub(/\047/, "\"")
+                    sub(/^[[:space:]]+/, "")
+                }
+                /^\[/ { section = $0 }
+                section == "[plugins.\"io.containerd.cri.v1.images\"]" &&
+                    /^snapshotter =/ {
+                    gsub(/"/, "", $3)
+                    value = $3
+                }
+                END {
+                    if (value == "") exit 1
+                    print value
+                }
+            ') || {
+                echo "❌ FAILED: Could not determine IPE containerd CRI snapshotter"
+                exit 1
+            }
+            if [ "$snapshotter" = erofs ]; then
+                echo "⚠ SKIPPED: SELinux denied-read probe with IPE EROFS CRI (mount-wide context= conflicts with workload labels); AVC scan passed"
+                exit 0
+            fi
+            ;;
+        *)
+            echo "❌ FAILED: Unexpected IPE policy state: $active"
+            exit 1
+            ;;
+    esac
+fi
+
 # Check enforcement after the log scan; subsequent invocations exclude only
 # the probe's narrowly identified AVCs.
 check_enforced_denial() (
     local file context directory image pod_config container_config sandbox_id="" container_id=""
     local state status logs attempt
-    [ "$(getenforce)" = "Enforcing" ] || {
-        echo "❌ FAILED: SELinux is not enforcing"
-        return 1
-    }
     for tool in crictl chcon stat mktemp jq timeout; do
         command -v "$tool" &>/dev/null || {
             echo "❌ FAILED: $tool command not found"

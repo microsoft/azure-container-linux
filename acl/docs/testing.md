@@ -49,3 +49,12 @@ Additional tests live in `acl/tests/`:
 - Disk I/O error detection (`run-dmesg-io-error-test.sh`)
 - Container runtime smoke tests (`run-container-test.sh`)
 - SELinux AVC check and confined-container denial probe (`run-selinux-avc-test.sh`)
+
+The SELinux test always checks for unexpected AVCs and requires enforcing mode.
+It also verifies that a confined container cannot read a DAC-readable protected
+file. When IPE is active and containerd selects the EROFS CRI snapshotter, only
+the denied-read probe is explicitly skipped: the EROFS profile's mount-wide
+`context=` fallback conflicts with CRI workload labels. The probe still runs
+on current QEMU smoke boots (without active IPE) and on Azure without that
+EROFS profile. Once EROFS supports SELinux-labeled CRI workloads, run the
+denied-read probe with IPE/EROFS active as well and remove this skip.

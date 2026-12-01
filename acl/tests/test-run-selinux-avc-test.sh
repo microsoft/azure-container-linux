@@ -5,8 +5,10 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 OUTPUT=$(mktemp)
 CRI_LOG=$(mktemp)
-export CRI_LOG
-trap 'rm -f -- "$OUTPUT" "$CRI_LOG"' EXIT
+IPE_DIR=$(mktemp -d)
+CONFIG_PATH=$(mktemp)
+export CRI_LOG ACL_IPE_DIR="$IPE_DIR" ACL_CONTAINERD_CONFIG_PATH="$CONFIG_PATH"
+trap 'rm -f -- "$OUTPUT" "$CRI_LOG" "$CONFIG_PATH" "$IPE_DIR/policies/acl_ipe_boot_policy/active"; rmdir -- "$IPE_DIR/policies/acl_ipe_boot_policy" "$IPE_DIR/policies" "$IPE_DIR"' EXIT
 
 dmesg() { printf '%s\n' "${DMESG_LOG:-boot completed}"; }
 journalctl() { printf '%s\n' "${JOURNAL_LOG:-}"; }
@@ -15,6 +17,11 @@ stat() { printf '%s\n' 'system_u:object_r:shadow_t:s0'; }
 chcon() { :; }
 sleep() { :; }
 timeout() { shift; "$@"; }
+containerd() {
+    [[ "$1" == --config && "$2" == "$ACL_CONTAINERD_CONFIG_PATH" && "$3" == config && "$4" == dump ]] || return 1
+    [[ "${CONFIG_ERROR:-false}" == false ]] || return 1
+    printf "[plugins.'io.containerd.cri.v1.images']\n  snapshotter = '%s'\n" "${SNAPSHOTTER:-erofs}"
+}
 crictl() {
     [[ "$1" == --timeout ]] || return 1
     local client_timeout="$2"
@@ -59,10 +66,10 @@ crictl() {
         *) echo "Unexpected crictl invocation: $*" >&2; return 1 ;;
     esac
 }
-export -f dmesg journalctl getenforce stat chcon sleep timeout crictl
+export -f dmesg journalctl getenforce stat chcon sleep timeout containerd crictl
 
 check_case() {
-    local name="$1" expected_status="$2" expected_output="$3" status=0
+    local name="$1" expected_status="$2" expected_output="$3" expect_cri="${4:-true}" status=0
     : > "$CRI_LOG"
     bash "$SCRIPT_DIR/run-selinux-avc-test.sh" > "$OUTPUT" 2>&1 || status=$?
     if [[ "$status" -ne "$expected_status" ]] || ! grep -Fq "$expected_output" "$OUTPUT"; then
@@ -73,6 +80,11 @@ check_case() {
     if { grep -Fq 'runp ' "$CRI_LOG" && ! grep -Fq 'rmp sandbox-123' "$CRI_LOG"; } ||
         { grep -Fq 'start container-123' "$CRI_LOG" && ! grep -Fq 'rm container-123' "$CRI_LOG"; }; then
         printf 'FAIL: %s did not clean up the CRI container and sandbox\n' "$name" >&2
+        cat "$CRI_LOG" >&2
+        exit 1
+    fi
+    if [[ "$expect_cri" == false && -s "$CRI_LOG" ]]; then
+        printf 'FAIL: %s unexpectedly invoked CRI\n' "$name" >&2
         cat "$CRI_LOG" >&2
         exit 1
     fi
@@ -130,3 +142,31 @@ DMESG_LOG='boot completed'
 JOURNAL_LOG='audit: avc: denied { read } comm="cat" name="other" scontext=system_u:system_r:container_t:s0:c123,c456 tcontext=system_u:object_r:shadow_t:s0 tclass=file permissive=0'
 export DMESG_LOG JOURNAL_LOG
 check_case 'unrelated journal AVC still fails' 1 'AVC denials found in journal: 1'
+
+DMESG_LOG='boot completed'
+JOURNAL_LOG=''
+export DMESG_LOG JOURNAL_LOG
+mkdir -p "$IPE_DIR/policies/acl_ipe_boot_policy"
+printf '1\n' > "$IPE_DIR/policies/acl_ipe_boot_policy/active"
+check_case 'active IPE EROFS skips only denial probe' 0 'SKIPPED: SELinux denied-read probe with IPE EROFS CRI' false
+MODE=Permissive
+export MODE
+check_case 'active IPE EROFS still requires enforcing mode' 1 'SELinux is not enforcing' false
+unset MODE
+DMESG_LOG='audit: avc: denied { read } comm="other" name="other" scontext=system_u:system_r:container_t:s0 tcontext=system_u:object_r:shadow_t:s0 tclass=file permissive=0'
+export DMESG_LOG
+check_case 'active IPE EROFS still rejects unrelated AVC' 1 'AVC denials found in dmesg: 1' false
+DMESG_LOG='boot completed'
+export DMESG_LOG
+SNAPSHOTTER=overlayfs
+export SNAPSHOTTER
+check_case 'active IPE with overlayfs runs denial probe' 0 'Enforcing SELinux denied container_t read of shadow_t'
+unset SNAPSHOTTER
+printf '0\n' > "$IPE_DIR/policies/acl_ipe_boot_policy/active"
+check_case 'inactive IPE runs denial probe' 0 'Enforcing SELinux denied container_t read of shadow_t'
+printf 'invalid\n' > "$IPE_DIR/policies/acl_ipe_boot_policy/active"
+check_case 'unexpected IPE state fails' 1 'Unexpected IPE policy state: invalid' false
+printf '1\n' > "$IPE_DIR/policies/acl_ipe_boot_policy/active"
+CONFIG_ERROR=true
+export CONFIG_ERROR
+check_case 'unreadable IPE snapshotter fails' 1 'Could not determine IPE containerd CRI snapshotter' false
