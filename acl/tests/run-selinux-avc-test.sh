@@ -199,7 +199,11 @@ EOF
         return 1
     }
     status=$(crictl inspect -o json "$container_id" | jq -er '.status.exitCode') || return 1
-    logs=$(crictl logs "$container_id") || return 1
+    logs=$(crictl logs "$container_id" 2>&1) || {
+        echo "❌ FAILED: Could not read SELinux probe container logs"
+        echo "$logs"
+        return 1
+    }
     if ! grep -Eq '^system_u:system_r:container_t:s0(:c[0-9]+(,c[0-9]+)*)?$' <<< "$logs"; then
         echo "❌ FAILED: Probe process did not run as container_t"
         echo "$logs"

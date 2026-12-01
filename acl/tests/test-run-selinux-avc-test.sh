@@ -42,9 +42,13 @@ crictl() {
                 "${CONTAINER_STATE:-CONTAINER_EXITED}" "${READ_EXIT:-1}"
             ;;
         logs)
+            if [[ "${LOGS_ERROR:-false}" == true ]]; then
+                echo "simulated CRI log retrieval failure" >&2
+                return 1
+            fi
             printf '%s\n' "${PROCESS_CONTEXT:-system_u:system_r:container_t:s0:c123,c456}"
             if [[ "${READ_EXIT:-1}" -ne 0 ]]; then
-                printf 'cat: /acl-selinux-denial: %s\n' "${READ_ERROR:-Permission denied}"
+                printf 'cat: /acl-selinux-denial: %s\n' "${READ_ERROR:-Permission denied}" >&2
             fi
             ;;
         stop|rm|stopp|rmp) return 0 ;;
@@ -71,7 +75,11 @@ check_case() {
     printf 'PASS: %s\n' "$name"
 }
 
-check_case 'confined read is denied' 0 'Enforcing SELinux denied container_t read of shadow_t'
+check_case 'confined read denial on stderr is accepted' 0 'Enforcing SELinux denied container_t read of shadow_t'
+LOGS_ERROR=true
+export LOGS_ERROR
+check_case 'log retrieval failure is reported' 1 'simulated CRI log retrieval failure'
+unset LOGS_ERROR
 READ_EXIT=0
 export READ_EXIT
 check_case 'unexpectedly allowed read fails' 1 'Confined read was not denied as expected (exit 0)'
