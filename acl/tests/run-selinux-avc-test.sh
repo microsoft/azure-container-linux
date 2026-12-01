@@ -35,7 +35,7 @@ if [ -z "$DMESG_OUTPUT" ]; then
 fi
 
 # Only exclude AVCs from this test's known probe, not other container_t denials.
-probe_avc='avc:[[:space:]]+denied[[:space:]]+\{[[:space:]]+read[[:space:]]+\}.*comm="acl-selinux-cat" name="acl-selinux-denial\.[^"]+".*scontext=system_u:system_r:container_t:s0[[:space:]].*tcontext=[^[:space:]]*:shadow_t:s0[[:space:]].*tclass=file.*permissive=0'
+probe_avc='avc:[[:space:]]+denied[[:space:]]+\{[[:space:]]+read[[:space:]]+\}.*comm="cat" name="acl-selinux-denial\.[[:alnum:]]{6}".*scontext=system_u:system_r:container_t:s0(:c[0-9]+,c[0-9]+)?[[:space:]].*tcontext=[^[:space:]]*:shadow_t:s0[[:space:]].*tclass=file.*permissive=0'
 DMESG_AVC_DENIALS=$(echo "$DMESG_OUTPUT" | grep -E "avc:[[:space:]]+denied" | grep -Ev "$probe_avc" || true)
 
 # Also check journalctl for AVC denials
@@ -93,12 +93,13 @@ fi
 # Check enforcement after the log scan; subsequent invocations exclude only
 # the probe's narrowly identified AVCs.
 check_enforced_denial() (
-    local file context context_file error_file executable status
+    local file context directory image pod_config container_config sandbox_id="" container_id=""
+    local state status logs attempt
     [ "$(getenforce)" = "Enforcing" ] || {
         echo "❌ FAILED: SELinux is not enforcing"
         return 1
     }
-    for tool in runcon chcon stat mktemp; do
+    for tool in crictl chcon stat mktemp jq timeout; do
         command -v "$tool" &>/dev/null || {
             echo "❌ FAILED: $tool command not found"
             return 1
@@ -106,19 +107,30 @@ check_enforced_denial() (
     done
 
     file=$(mktemp /tmp/acl-selinux-denial.XXXXXX)
-    error_file=$(mktemp /tmp/acl-selinux-error.XXXXXX) || {
+    directory=$(mktemp -d /tmp/acl-selinux-probe.XXXXXX) || {
         rm -f -- "$file"
         return 1
     }
-    executable=$(mktemp /tmp/acl-selinux-cat.XXXXXX) || {
-        rm -f -- "$file" "$error_file"
-        return 1
+    cleanup_probe() {
+        local exit_status=$? cleanup_status=0
+        trap - EXIT
+        if [ -n "$container_id" ]; then
+            crictl stop -t 2 "$container_id" > /dev/null || cleanup_status=1
+            crictl rm "$container_id" > /dev/null || cleanup_status=1
+        fi
+        if [ -n "$sandbox_id" ]; then
+            crictl stopp "$sandbox_id" > /dev/null || cleanup_status=1
+            crictl rmp "$sandbox_id" > /dev/null || cleanup_status=1
+        fi
+        rm -f -- "$file" "$directory/pod.json" "$directory/container.json" "$directory/probe.log" || cleanup_status=1
+        rmdir -- "$directory" || cleanup_status=1
+        if [ "$cleanup_status" -ne 0 ]; then
+            echo "❌ FAILED: Could not clean up SELinux probe container" >&2
+            exit_status=1
+        fi
+        exit "$exit_status"
     }
-    context_file=$(mktemp /tmp/acl-selinux-context.XXXXXX) || {
-        rm -f -- "$file" "$error_file" "$executable"
-        return 1
-    }
-    trap 'rm -f -- "$file" "$error_file" "$executable" "$context_file"' EXIT
+    trap cleanup_probe EXIT
     printf 'SELinux denial probe\n' > "$file"
     chmod 644 "$file"
     chcon -t shadow_t "$file"
@@ -132,39 +144,77 @@ check_enforced_denial() (
         return 1
     }
 
-    cp "$(command -v cat)" "$executable"
-    chmod 755 "$executable"
-    chcon -t container_file_t "$executable"
-    context=$(stat -c %C "$executable")
-    [[ "$context" == *:container_file_t:* ]] || {
-        echo "❌ FAILED: Probe executable has unexpected label: $context"
+    image='mcr.microsoft.com/azurelinux/base/nginx:1'
+    for attempt in 1 2 3; do
+        if timeout 300 crictl pull "$image" > /dev/null; then
+            break
+        fi
+        if [ "$attempt" -eq 3 ]; then
+            echo "❌ FAILED: Could not pull SELinux probe image after $attempt attempts"
+            return 1
+        fi
+        sleep $((15 * attempt))
+    done
+
+    pod_config="$directory/pod.json"
+    container_config="$directory/container.json"
+    cat > "$pod_config" <<EOF
+{"metadata":{"name":"acl-selinux-probe","namespace":"default","uid":"${directory##*/}","attempt":1},
+ "log_directory":"$directory",
+ "linux":{"security_context":{"namespace_options":{"network":2}}}}
+EOF
+    jq -n --arg image "$image" --arg file "$file" '{
+        metadata: {name: "acl-selinux-probe"},
+        image: {image: $image},
+        command: ["/bin/sh", "-c", "tr -d \"\\000\\n\" < /proc/self/attr/current; echo; cat /acl-selinux-denial > /dev/null"],
+        envs: [{key: "LC_ALL", value: "C"}],
+        mounts: [{container_path: "/acl-selinux-denial", host_path: $file,
+                  readonly: true, selinux_relabel: false}],
+        log_path: "probe.log",
+        linux: {security_context: {run_as_user: {value: 0},
+                                   selinux_options: {type: "container_t"}}}
+    }' > "$container_config"
+
+    sandbox_id=$(crictl runp "$pod_config") || {
+        echo "❌ FAILED: Could not start SELinux probe sandbox"
+        return 1
+    }
+    container_id=$(crictl create "$sandbox_id" "$container_config" "$pod_config") || {
+        echo "❌ FAILED: Could not create SELinux probe container"
+        return 1
+    }
+    crictl start "$container_id" > /dev/null || {
+        echo "❌ FAILED: Could not start SELinux probe container"
         return 1
     }
 
-    # The confined process must be able to write both redirected streams.
-    chcon -t container_file_t "$context_file" "$error_file"
-    status=0
-    runcon -u system_u -r system_r -t container_t -l s0 -- "$executable" /proc/self/attr/current >"$context_file" 2>"$error_file" || status=$?
-    if [ "$status" -ne 0 ]; then
-        echo "❌ FAILED: Cannot enter the confined container_t domain (exit $status)"
-        cat "$error_file"
-        cat "$context_file"
-        dmesg | grep -Ei 'avc:[[:space:]]+denied|segfault|trap|runcon|acl-selinux-cat' | tail -n 20 || true
+    for attempt in {1..30}; do
+        state=$(crictl inspect -o json "$container_id" | jq -er '.status.state') || return 1
+        [ "$state" = CONTAINER_EXITED ] && break
+        sleep 1
+    done
+    [ "$state" = CONTAINER_EXITED ] || {
+        echo "❌ FAILED: SELinux probe container did not exit"
+        return 1
+    }
+    status=$(crictl inspect -o json "$container_id" | jq -er '.status.exitCode') || return 1
+    logs=$(crictl logs "$container_id") || return 1
+    if ! grep -Eq '^system_u:system_r:container_t:s0(:c[0-9]+(,c[0-9]+)*)?$' <<< "$logs"; then
+        echo "❌ FAILED: Probe process did not run as container_t"
+        echo "$logs"
         return 1
     fi
-    context=$(cat "$context_file")
-    [[ "$context" == system_u:system_r:container_t:s0 ]] || {
-        echo "❌ FAILED: Probe process has unexpected context: $context"
-        return 1
-    }
-
-    status=0
-    LC_ALL=C runcon -u system_u -r system_r -t container_t -l s0 -- "$executable" "$file" > /dev/null 2> "$error_file" || status=$?
-    if [ "$status" -ne 1 ] || ! grep -q 'Permission denied' "$error_file"; then
+    if [ "$status" -ne 1 ] ||
+        ! grep -Eq 'cat: .*acl-selinux-denial.*Permission denied' <<< "$logs"; then
         echo "❌ FAILED: Confined read was not denied as expected (exit $status)"
-        cat "$error_file"
+        echo "$logs"
         return 1
     fi
+    context=$(stat -c %C "$file")
+    [[ "$context" == *:shadow_t:* ]] || {
+        echo "❌ FAILED: Probe file was relabeled during container execution: $context"
+        return 1
+    }
     echo "✅ Enforcing SELinux denied container_t read of shadow_t despite DAC read permission"
 )
 
