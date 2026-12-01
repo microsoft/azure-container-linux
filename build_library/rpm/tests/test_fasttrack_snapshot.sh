@@ -83,8 +83,8 @@ grep -Fxq -- '--arch=x86_64,noarch' "${work_dir}/query-args"
 
 sysext_unmount_cleanup="$(sed -n '/^# Unmount in order to get rid of the overlay$/,/^if \[\[ "\$FLAGS_generate_pkginfo"/p' \
     "${SCRIPT_ROOT}/build_sysext" | sed '$d')"
-sysext_final_cleanup="$(sed -n '/^info "Removing non-\/usr directories from sysext image"$/,/^mkdir -p .*extension-release.d/p' \
-    "${SCRIPT_ROOT}/build_sysext" | sed '$d')"
+sysext_final_cleanup="$(sed -n '/^info "Removing non-\/usr directories from sysext image"$/,/^done$/p' \
+    "${SCRIPT_ROOT}/build_sysext")"
 (
     umount() {
         [[ -f "${BUILD_DIR}/${FLAGS_install_root_basename}/etc/yum.repos.d/fasttrack-preview.repo" ]] ||
