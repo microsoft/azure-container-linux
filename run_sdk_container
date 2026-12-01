@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 #
 # Copyright (c) 2021 The Flatcar Maintainers.
 # Use of this source code is governed by a BSD-style license that can be
@@ -185,7 +185,7 @@ if [[ -z ${stat} ]] ; then
     docker_flags=(
         "${tty[@]}"
         -i
-        --mount type=tmpfs,destination=/tmp
+        --tmpfs /tmp:exec
         -v /dev:/dev
         -v "${PWD}/sdk_container:/mnt/host/source/"
         -v "${PWD}/__build__/images:/mnt/host/source/src/build"

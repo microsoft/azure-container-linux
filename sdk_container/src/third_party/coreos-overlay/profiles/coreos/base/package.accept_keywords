@@ -32,14 +32,11 @@ app-crypt/azure-keyvault-pkcs11
 # The only available ebuild (from GURU) has ~amd64 and no keyword for arm64 yet.
 =app-crypt/clevis-19-r1 **
 
-# Needed to address the ever-growing list of CVEs
-=app-editors/vim-9.1.1652 ~amd64 ~arm64
-=app-editors/vim-core-9.1.1652 ~amd64 ~arm64
-
-# Needed by arm64-native SDK.
-=app-emulation/open-vmdk-1.0 *
+# No stable keywords yet because it's new.
+=app-emulation/open-vmdk-0.3.12 ~amd64
 
 # Keep versions on both arches in sync.
+=app-emulation/qemu-10.0.5 ~arm64
 =app-emulation/qemu-guest-agent-9.2.0 ~arm64
 
 # Packages are in Gentoo but not expected to be used outside Flatcar, so they
@@ -55,11 +52,10 @@ dev-cpp/azure-security-keyvault-keys
 =dev-libs/cowsql-1.15.9 ~arm64
 =dev-libs/ding-libs-0.6.2-r1 ~arm64
 
-# CVE-2025-7039
-=dev-libs/glib-2.84.4 ~amd64 ~arm64
+# The only available ebuild has ~amd64 and no keyword for arm64 yet.
+=dev-libs/jose-14 **
 
 # The only available ebuild (from GURU) has ~amd64 and no keyword for arm64 yet.
-=dev-libs/jose-12 **
 =dev-libs/luksmeta-9-r1 **
 
 # Keep versions on both arches in sync.
@@ -71,29 +67,15 @@ dev-cpp/azure-security-keyvault-keys
 # Catalyst 4 is not stable yet, but earlier versions are masked now.
 =dev-util/catalyst-4.0.0 ~amd64 ~arm64
 
-# CVE-2025-7039
-=dev-util/gdbus-codegen-2.84.4 ~amd64 ~arm64
-=dev-util/glib-utils-2.84.4 ~amd64 ~arm64
-
 # Keep versions on both arches in sync.
 =net-firewall/conntrack-tools-1.4.8-r1 ~arm64
-
-# Needed to address CVE-2025-2312.
-=net-fs/cifs-utils-7.3 ~amd64 ~arm64
 
 # Keep versions on both arches in sync.
 =net-libs/libnetfilter_cthelper-1.0.1-r1 ~arm64
 =net-libs/libnetfilter_cttimeout-1.0.1 ~arm64
 
-# CVE-2025-54349, CVE-2025-54350, CVE-2025-54351
-=net-misc/iperf-3.19.1 ~amd64 ~arm64
-
-# Keep versions on both arches in sync.
-=net-misc/ntp-4.2.8_p18-r1 ~arm64
-=net-nds/rpcbind-1.2.8 ~arm64
-
-# CVE-2025-61984, CVE-2025-61985
-=net-misc/openssh-10.2_p1 ~amd64 ~arm64
+# For CVE-2026-{59995,59996,59997,59998,59999,60000,60001,60002}
+=net-misc/openssh-10.4_p1-r1
 
 # Packages are in Gentoo but not expected to be used outside Flatcar, so they
 # are generally never stabilised. Thus an unusual form is used to pick up the
@@ -101,10 +83,14 @@ dev-cpp/azure-security-keyvault-keys
 sys-apps/azure-vm-utils
 
 # Keep versions on both arches in sync.
-=sys-apps/iproute2-6.16.0 ~arm64
-=sys-apps/portage-3.0.68 ~arm64
 =sys-apps/zram-generator-1.2.1 ~arm64
 =sys-auth/sssd-2.9.7 ~arm64
+
+# So it builds with rust provided by SDK without pulling some older
+# version of rust-bin, that does not support aarch64 for some reason.
+=sys-block/thin-provisioning-tools-1.3.0 ~amd64 ~arm64
+
+# Keep versions on both arches in sync.
 =sys-boot/mokutil-0.7.2 **
 
 # Enable ipvsadm for arm64.
@@ -112,3 +98,12 @@ sys-apps/azure-vm-utils
 
 # Keep versions on both arches in sync.
 =sys-fs/lxcfs-6.0.4 ~arm64
+
+=app-containers/containerd-2.1* ~amd64 ~arm64
+=app-containers/runc-1.3* ~amd64 ~arm64
+
+# Not stabilised for arm64 yet.
+dev-db/etcd amd64
+
+# Bump early for newer features.
+=sys-kernel/dracut-109* ~amd64 ~arm64

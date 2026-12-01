@@ -22,7 +22,7 @@ HOMEPAGE="https://github.com/dracut-ng/dracut-ng/wiki"
 
 LICENSE="GPL-2"
 SLOT="0"
-IUSE="+dracut-cpio selinux test"
+IUSE="dracut-cpio selinux test"
 RESTRICT="test"
 PROPERTIES="test? ( test_privileged test_network )"
 
@@ -200,7 +200,7 @@ pkg_postinst() {
 	optfeature "Decrypt devices encrypted with cryptsetup/LUKS" \
 		"sys-fs/cryptsetup[-static-libs]"
 	optfeature "Support for GPG-encrypted keys for crypt module" \
-		app-crypt/gnupg
+		"app-alternatives/gpg[reference]" "app-alternatives/gpg[freepg(-)]"
 	optfeature \
 		"Allows use of dash instead of default bash (on your own risk)" \
 		app-shells/dash

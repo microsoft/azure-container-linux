@@ -103,9 +103,6 @@ app-portage/portage-utils -qmanifest
 # winbind needed by sssd
 net-fs/samba -regedit winbind
 
-# Drop extra dependencies
-sys-libs/ldb -lmdb -python
-
 # Enable nftables backend for the iptables instead of legacy backend
 net-firewall/iptables nftables
 net-firewall/nftables json
@@ -159,14 +156,10 @@ sys-fs/zfs minimal -rootfs
 # Do not tinker with /boot partition at installation time.
 sys-firmware/intel-microcode -initramfs
 sys-fs/zfs-kmod -initramfs
+sys-kernel/coreos-firmware -initramfs
 
 # For sys-auth/sssd
-net-dns/bind       gssapi
-net-dns/bind-tools gssapi
-
-# Flatcar can't benefit from this performance boost for several reasons, the
-# main one being the use of binary packages.
-sys-kernel/dracut -dracut-cpio
+net-dns/bind gssapi
 
 # Avoid initrd bloat by using OpenSSL instead of gcrypt in systemd.
 # systemd-journal's FSS feature requires gcrypt, but Flatcar doesn't need it.
@@ -197,3 +190,13 @@ dev-lang/rust -system-llvm
 # disable mpfr in gawk, this ends up being pulled into initrd, making
 # it grow by another 2mb
 sys-apps/gawk -mpfr
+
+# We never had passwdqc stuff in old pam sys configs, so disable it
+# for now. Maybe this is something to enable later.
+sys-auth/pambase securetty -passwdqc sssd
+
+# We run the server in a container.
+dev-db/etcd -server
+
+# We only need the non-Python-based tools.
+app-emulation/open-vmdk -python

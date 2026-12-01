@@ -1,2 +1,5 @@
 # Temporarily put the SDK version ahead for sd-json support in Dracut.
-=sys-apps/systemd-257.7 ~amd64 ~arm64
+
+# Needed for building signed sysexts with systemd-repart
+dev-libs/xxhash
+sys-fs/erofs-utils
