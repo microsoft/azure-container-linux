@@ -57,7 +57,6 @@ them and check their contents with dm-verity as they are read.
 
 | Option | Scope | Observed result |
 | --- | --- | --- |
-| Keep `4459.2.4` | Retain the current SDK. Adding signed extensions would be a separate backport. | No base rebase. ACL's existing extension builder produces unsigned SquashFS images. |
 | Rebase to `4593.2.5` and backport signing | Update the SDK and adapt the later signing changes to ACL. | Git reported conflicts at **8 paths** for the base change, before adding signing. The guest would still use systemd 255. |
 | Rebase to `4757.2.4` | Update the SDK to a version that includes Flatcar's signing code. | Git reported conflicts at **40 paths**. The ACL RPM build still produces unsigned extensions. |
 
