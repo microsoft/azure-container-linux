@@ -183,7 +183,8 @@ run_audit_fallback_validation() (
 
     ssh_cmd "sudo bash -s -- '${config}' '${dropin}'" <<'EOF' || return
 set -euo pipefail
-/usr/bin/containerd --config /usr/share/containerd/config.toml config dump |
+containerd_pid="$(systemctl show --property=MainPID --value containerd)"
+"/proc/${containerd_pid}/exe" --config /usr/share/containerd/config.toml config dump |
     sed -e '/^imports = /d' \
         -e 's/^\([[:space:]]*use_local_image_pull = \)false$/\1true/' > "$1"
 grep -Eq '^[[:space:]]*use_local_image_pull = true$' "$1"
@@ -191,14 +192,14 @@ printf '[Service]\nEnvironment=CONTAINERD_CONFIG=%s\n' "$1" > "$2"
 systemctl daemon-reload
 systemctl restart containerd
 systemctl is-active --quiet containerd
-pid="$(systemctl show --property=MainPID --value containerd)"
-cmdline="$(tr '\0' ' ' < "/proc/${pid}/cmdline")"
+containerd_pid="$(systemctl show --property=MainPID --value containerd)"
+cmdline="$(tr '\0' ' ' < "/proc/${containerd_pid}/cmdline")"
 [[ " ${cmdline} " == *" --config /run/containerd/acl-config.toml "* ]] || {
     echo "Containerd is not using the IPE-selected config" >&2
     exit 1
 }
-expected="$(/usr/bin/containerd --config "$1" config dump | sed '/^imports = /d')"
-effective="$(/usr/bin/containerd --config /run/containerd/acl-config.toml config dump |
+expected="$("/proc/${containerd_pid}/exe" --config "$1" config dump | sed '/^imports = /d')"
+effective="$("/proc/${containerd_pid}/exe" --config /run/containerd/acl-config.toml config dump |
     sed '/^imports = /d')"
 [[ "${effective}" == "${expected}" ]] || {
     echo "Containerd did not select the expected base fallback" >&2

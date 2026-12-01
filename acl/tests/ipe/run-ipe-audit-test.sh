@@ -525,14 +525,18 @@ systemctl is-active --quiet containerd ||
     fail "containerd is not running"
 containerd_pid="$(systemctl show --property=MainPID --value containerd)" ||
     fail "could not get containerd's PID"
+containerd_exe="/proc/${containerd_pid}/exe"
+if [[ -x /usr/libexec/containerd-acl/containerd && ! "${containerd_exe}" -ef /usr/libexec/containerd-acl/containerd ]]; then
+    fail "IPE is active but containerd is not running the ACL daemon"
+fi
 containerd_cmdline="$(tr '\0' ' ' < "/proc/${containerd_pid}/cmdline")" ||
     fail "could not read containerd's command line"
 [[ " ${containerd_cmdline} " == *" --config /run/containerd/acl-config.toml "* ]] ||
     fail "containerd is not using the IPE-selected config"
-containerd_defaults="$(/usr/bin/containerd config default)" ||
+containerd_defaults="$("${containerd_exe}" config default)" ||
     fail "could not read containerd's default configuration"
 if grep -Eq '^[[:space:]]*enable_dmverity_referrers[[:space:]]*=' <<< "${containerd_defaults}"; then
-    if ! /usr/bin/containerd --config /run/containerd/acl-config.toml config dump |
+    if ! "${containerd_exe}" --config /run/containerd/acl-config.toml config dump |
         awk '
             {
                 gsub(/\047/, "\"")

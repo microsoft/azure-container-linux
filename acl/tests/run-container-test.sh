@@ -57,7 +57,8 @@ require_erofs_profile() {
     [[ " ${containerd_cmdline} " == *" --config /run/containerd/acl-config.toml "* ]] ||
         fail "Containerd is not using the IPE-selected config"
 
-    effective_config="$(containerd --config /run/containerd/acl-config.toml config dump)"
+    effective_config="$("/proc/${containerd_pid}/exe" --config /run/containerd/acl-config.toml config dump)" ||
+        fail "Could not read the running containerd config"
     snapshotter="$(awk '
         {
             gsub(/\047/, "\"")
