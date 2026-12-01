@@ -105,23 +105,30 @@ cryptsetup support. The 4757 SDK profile explicitly requests it.
 The [conflict map for 4593.2.5 and 4757.2.4](flatcar-stable-rebase-conflicts.md)
 shows which files conflict, what changed on each side, and which decisions are left to the reviewer.
 
-**The code rebase is done. We have not yet shown that the new ACL image boots.**
-We reapplied all **94 ACL commits** to `4757.2.4`. Conflicts affected code
-that both projects had changed: the disk layout, Azure boot settings,
-build tools, and how extensions are packaged. The [integration branch commit][integration]
-keeps ACL's original Git history.
+**The rebase is not complete.** Two separate changes into the same `aclmain`
+snapshot ([`dcfd9deef4`](https://github.com/microsoft/azure-container-linux/commit/dcfd9deef47b2200b165dfdbf001300ceed656ab), 1 December 2026) are ready for review, one for each Stable target.
+Neither has been merged into `aclmain` or qualified by a successful
+`acldevel` run. The [per-commit ledger and qualification procedure](flatcar-stable-replay-ledger.md)
+map all **102** source commits to both results, explain every manual resolution,
+and list integration fixes separately.
 
-The 8 and 40 counts above compare the **same combined ACL changes** against
-each newer release. When we reapplied the commits one by one to `4757.2.4`,
-the first commit alone had conflicts at 33 paths. That is a separate
-measurement, not another 33 to add to 40. Neither count measures days of work.
+| Target | Source commits applied automatically | Source commits requiring manual resolution | Integration candidate |
+| --- | ---: | ---: | --- |
+| `4593.2.5` | 97 | 5 | [Review `75b898637b` against `aclmain`](https://github.com/microsoft/azure-container-linux/compare/dcfd9deef47b2200b165dfdbf001300ceed656ab...75b898637b6f5e9eaeb2943a308a850ecfb7d465) |
+| `4757.2.4` | 90 | 12 | [Review `a1c30f3719` against `aclmain`](https://github.com/microsoft/azure-container-linux/compare/dcfd9deef47b2200b165dfdbf001300ceed656ab...a1c30f37198fd40064ae7d2bc78b93a81f04aac8) |
 
-Local checks covered how the SDK (the tools used to build the OS) passes
-settings to tests, and eight combinations of disk layouts and architectures.
-The first integration build stopped at an obsolete file link. After we
-[fixed the link][bootstrap-fix], the next build got further but stopped while
-downloading curl. Neither build produced an OS image. That is a **build
-failure**, not an observed boot failure.
+The 8 and 40 counts refer to **paths** for all ACL changes combined;
+5 and 12 count **source commits** that needed a manual resolution during replay.
+Of the four changes since the November review snapshot, only FastTrack snapshot
+coverage needed a new manual resolution, on 4757. The [earlier 4757 experiment][integration] covered 94 of the 102 source commits.
+Its results are not qualification of either candidate above.
+
+Local checks covered FastTrack snapshot handling, SDK settings, Azure test
+arguments, eight disk-layout combinations and 49 release-verification unit tests
+per candidate. Earlier 4757 runs stopped at an obsolete SDK file
+link, then at a curl download after the [link fix][bootstrap-fix]. Neither
+produced a boot result. CI is on hold. After review and explicit approval, the
+next gate is a separate `acldevel` build and test run on each exact integration commit.
 
 Two results remain unverified:
 
