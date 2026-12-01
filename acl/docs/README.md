@@ -19,6 +19,7 @@ Detailed documentation for Azure Container Linux.
 | [Package Reports](package-reports.md)                  | Reporting and removing image packages                                 |
 | [Container Image Preload](containerd-image-preload.md) | Baking OCI images into the containerd store with the Image Customizer |
 | [Cherry-pick from Fork](cherry-pick-from-fork.md)      | Maintainer workflow for reviewing and validating fork contributions   |
+| [GitHub Releases](github-releases.md)                  | Preparing and publishing reviewed image-version release notes         |
 
 ## Maintainer Guides
 
