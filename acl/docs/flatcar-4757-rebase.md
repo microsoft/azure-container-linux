@@ -26,25 +26,6 @@ and inspected its AMD64 containerd and Azure extensions. Both used plain SquashF
 [4459.2.4][old-packages] and [4593.2.5][mid-artifacts], and dm-verity with a signed
 root hash in [4757.2.4][new-packages]. This check covered Flatcar, not ACL.
 
-### Would Flatcar's systemd 260 break a node that runs systemd 255?
-
-**Not just by rebasing.** The SDK assembles the image; the node runs the
-systemd RPM inside it. The [stock SDK for ACL's existing base][sdk-4459]
-already contains systemd 257.7, while the verified ACL guest runs 255. The [4593 SDK][sdk-4593]
-uses 257.9, and the [4757 SDK][sdk-4757] uses 260.1; Flatcar 4757.2.4's
-own **guest** uses 260.4. None of those SDK versions forces ACL to install
-a new guest systemd.
-
-| What the guest must do | Does Azure Linux 3 need systemd 260? |
-| --- | --- |
-| Read a signed extension | **No, based on the source.** [Systemd 255 understands the signed partition format][v255-ddi] and [can verify its signature][v255-verify]. The Azure Linux RPMs ship `systemd-sysext` and `systemd-dissect`. Both baseline kernel RPMs include the EROFS and dm-verity modules and enable root-hash signature verification. This is evidence of capability, **not** a successful mount on ACL. |
-| Reject an unsigned or untrusted extension | The [default policy in 255][v255-policy] allows unsigned images. Requiring a signature needs a trusted signer and a signed-only policy. Userspace verification alone does not satisfy the kernel integrity policy's (IPE) signed-verity check. |
-| Use Flatcar's new writable `/etc` and early-boot extension handling | The mutable mode used for `/etc` [arrived in systemd 256][mutable]; it is not in upstream 255. The [ACL rebase keeps its existing `/etc` setup][etc-builder] and [does not enable the early sysext service][dracut-config]. The signed-extension format does not require either change. |
-
-ACL currently uses zstd with **SquashFS**. That does not establish that its
-6.6 kernel can read zstd-compressed **EROFS**. The baseline package checks did
-not include mounting a signed ACL extension on either architecture.
-
 ## Rebase options and observed conflicts
 
 Flatcar `4757.2.4` uses its build tools to [sign its own extensions][signing], but ACL
@@ -60,7 +41,49 @@ them and check their contents with dm-verity as they are read.
 | Rebase to `4593.2.5` and backport signing | Update the SDK and adapt the later signing changes to ACL. | Git reported conflicts at **8 paths** for the base change, before adding signing. The guest would still use systemd 255. |
 | Rebase to `4757.2.4` | Update the SDK to a version that includes Flatcar's signing code. | Git reported conflicts at **40 paths**. The ACL RPM build still produces unsigned extensions. |
 
-**What did the 4593 backport test show?** Flatcar 4593's history already
+### Would Flatcar's systemd 260 break a node that runs systemd 255?
+
+**Both options keep the node on Azure Linux 3's systemd `255-37`.** ACL's
+[build entry point selects RPM mode][rpm-mode]. Its [package catalog][rpm-catalog]
+selects the software installed in the image. Updating the Flatcar scripts and
+SDK does not replace those packages. The compatibility question is **where a
+script runs**: a build command can use the SDK's systemd, but a script that
+runs during boot can use only the features in the node's RPMs.
+Neither stock builder installs ACL's RPMs unchanged: the [ACL image
+builder][rpm-install] calls the RPM installer instead of Flatcar's Portage
+installer. That integration is needed with either target.
+
+| What the scripts do | Rebase to `4593.2.5` | Rebase to `4757.2.4` |
+| --- | --- | --- |
+| Assemble the image in the SDK | The [stock SDK][sdk-4593] uses systemd 257.9. Its version need not match the node's: even the [4459 SDK][sdk-4459] contains 257.7. | The [stock SDK][sdk-4757] uses 260.1. **260.4 is the version on a stock Flatcar node**, not the version the rebase would install on ACL. |
+| Set up writable `/etc` when the node boots | The [4593 boot script][boot-4593] mounts a writable overlay. The [Azure Linux bootengine RPM][azl-bootengine] uses that same mechanism. ACL [adjusts the installed script][acl-boot-adjust] to read its own directory of default files. This step does not depend on newer systemd features. | The [4757 boot script][boot-4757] instead uses a *mutable configuration extension*: it merges `/etc` with `systemd-confext` and exits if the default extension is missing. [Mutable mode arrived in systemd 256][mutable]. Copying that boot behavior unchanged is **not compatible with 255**. |
+| Build and load system extensions | Stock 4593 builds plain SquashFS. Adding signing requires adapting the later signing changes to ACL, as described below. | Stock 4757 builds signed disk images and [tries to load extensions during early boot][early-4757]. The builder can create a signed image without requiring systemd 260 on the node. Moving extension loading into early boot is a separate change. |
+
+**Does this favor 4593?** If the goal is to take Flatcar's **guest boot scripts
+unchanged**, 4593 avoids the specific writable-`/etc` mismatch. That is not
+proof that all 4593 scripts work unchanged; both stock releases also expect
+a two-stage boot image, unlike ACL. If the goal is to take the **build scripts
+while keeping ACL's RPM boot path**, this mismatch does not by itself rule out
+4757. Boot scripts are shipped *inside* the [bootengine RPM][azl-bootengine];
+replacing them is different from updating the SDK. The [4757 ACL code][etc-builder]
+still prepares ACL's `/etc` defaults in RPM mode and only builds Flatcar's
+configuration extension in Portage mode. ACL's [early boot settings][dracut-config]
+also do not enable the upstream early extension merge. These are deliberate
+differences from an unchanged Flatcar build, not evidence that ACL has booted.
+
+**Signing has the same guest requirements on both bases.** [Systemd 255
+understands the signed image format][v255-ddi] and [can verify signatures][v255-verify],
+but its [default policy also accepts unsigned images][v255-policy]. The Azure
+Linux RPMs ship the verification tools, and both baseline kernel RPMs include
+EROFS and dm-verity. Neither rebase has demonstrated a signed ACL extension
+mount, rejection of an untrusted signer, or a failed read on damaged data.
+ACL's current zstd-compressed SquashFS is not proof of support for
+zstd-compressed EROFS. If kernel IPE trust is required, userspace signature
+verification alone does not establish it.
+
+### What did the 4593 signing backport test show?
+
+Flatcar 4593's history already
 contains the [original signing change][signing] **and its [revert][signing-revert]**:
 production builds lost the temporary signing key between building the OS image
 and building its platform extension. The [replacement that shipped][signing-final]
@@ -168,6 +191,14 @@ of RPM upgrades for ACL.
 [v255-verify]: https://github.com/systemd/systemd/blob/v255/src/shared/dissect-image.c#L2533-L2673
 [v255-policy]: https://github.com/systemd/systemd/blob/v255/src/shared/image-policy.c#L697-L718
 [mutable]: https://github.com/systemd/systemd/blob/v260/NEWS#L4534-L4539
+[rpm-mode]: ../../acl/build_rpm_image.sh#L178-L187
+[rpm-install]: ../../build_library/prod_image_util.sh#L100-L119
+[rpm-catalog]: ../../build_library/rpm/package_catalog.yaml#L17-L33
+[azl-bootengine]: https://github.com/microsoft/azurelinux/blob/d8a2284b8716e63f3604b8be2d460da8d1369504/SPECS/bootengine/bootengine.spec#L1-L41
+[acl-boot-adjust]: ../../build_library/rpm/dracut_install.sh#L208-L239
+[boot-4593]: https://github.com/flatcar/bootengine/blob/ad278c3d870540715e5f4768163c87307a221856/dracut/99setup-root/initrd-setup-root#L151-L165
+[boot-4757]: https://github.com/flatcar/bootengine/blob/b92a1ca9f698bb155ffb7e9cccf83e27e0727817/dracut/99setup-root/initrd-setup-root#L151-L174
+[early-4757]: https://github.com/flatcar/bootengine/blob/b92a1ca9f698bb155ffb7e9cccf83e27e0727817/dracut/99setup-root/initrd-setup-root-after-ignition#L169-L181
 [4757-3]: https://github.com/flatcar/scripts/releases/tag/stable-4757.2.3
 [integration]: https://github.com/microsoft/azure-container-linux/commit/3ca12b16d8f93f63b58a2f3c2d0fd9169ec003cb
 [bootstrap-fix]: https://github.com/microsoft/azure-container-linux/commit/7ff0a8f414769452c427a75f4b5422a2449ef474
