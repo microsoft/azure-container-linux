@@ -1,15 +1,19 @@
 # GitHub releases for Azure Container Linux
 
 The [publish-acl-release skill](../../.github/skills/publish-acl-release/SKILL.md)
-helps a maintainer draft and publish a GitHub Release for each **published
-image version**. A new image version still needs a release when it reuses an
-earlier ACL source commit. The skill is a review procedure, not an automatic
-release workflow: it does not publish on merge or on a schedule.
+helps a maintainer draft and publish a GitHub Release after a new ACL **image
+version** is published to production for AKS to use. The skill asks you to
+confirm this before it starts. A new image version still needs a release when
+it reuses an earlier ACL source commit. The skill is a review procedure, not an
+automatic release workflow: it does not publish on merge or on a schedule.
 
 ## Before starting
 
-- From the published image's release record, copy the **publisher pipeline
-  run URL**. Supply that link to the skill; it resolves the image version
+- Copy the URL of the production publish run that published the image, from the
+  [ACL-Publish-MCR-And-ACG pipeline](https://dev.azure.com/mariner-org/ACL/_build?definitionId=5425).
+  That run is the release record: production publish runs, and the
+  `acl-analyze-build` run that triggered them, are kept for 10 years. Supply
+  the link to the skill; it resolves the image version
   and ACL source commit from the run and its linked producer records. You
   need not provide both manually. Identify the intended release branch if
   the records cannot establish it.
@@ -34,8 +38,10 @@ Ask a Copilot agent with this repository checked out:
 
 The publisher run URL belongs in the private evidence note, **not** in the
 public release body. A successful run by itself is not proof of publication;
-if the agent cannot confirm the shipped record, provide that record for
-review rather than guessing.
+if the agent cannot confirm the shipped record, run acl-pipelines'
+[`scripts/publish/verify-release.sh`](https://dev.azure.com/mariner-org/ACL/_git/acl-pipelines?path=/scripts/publish/verify-release.sh&version=GBmain)
+with the publish run's build ID, which checks that its MCR and ACG versions
+are live, and provide that result for review rather than guessing.
 The agent verifies the publication, source pins, version, last shipped
 baseline, and package evidence before drafting. If there is no established
 shipped baseline, choose one explicitly or approve an **initial release**
