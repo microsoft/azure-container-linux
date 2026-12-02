@@ -26,13 +26,10 @@ prepare a reviewable Markdown file, then publish its reviewed contents after
 the user explicitly approves that file, version, baseline, and target commit.
 Creating a draft file is **not** approval to create a GitHub release. Never
 publish in the same turn that first presents the draft.
-Release ACL image versions headed to AKS. Which published builds become
-releases is still being decided; ideally, publish before AgentBaker picks up the
-image so it can use the release notes. A released image version needs its own
-GitHub Release, including builds that reuse an ACL source commit.
-An existing release at that commit does not cover
-a different image version. Notes must capture verified user-facing changes
-from both ACL source and build/publishing pipelines, not internal scaffolding.
+A new image version gets its own GitHub Release, even if it reuses the ACL
+source commit of an earlier release; that release does not cover it. Notes must
+capture verified user-facing changes from both ACL source and build/publishing
+pipelines, not internal scaffolding.
 
 Use [`scripts/verify_release.py`](scripts/verify_release.py) for deterministic
 package comparison, RPM epoch/version normalization, multiversion handling,
@@ -53,6 +50,10 @@ Separate missing acquisition/tooling from unsupported historical claims:
 the original prose is not proof of package contents or runtime behavior.
 
 ## 1. Pin the candidate and the last published baseline
+
+First, ask the maintainer to confirm that this publish run put a new ACL
+version into production for AKS to use. If they don't confirm it, stop: this
+skill is only for those releases.
 
 Start from the maintainer-provided publisher run URL. Read the run under the
 maintainer's authorized access; confirm its identity, successful publication,
