@@ -25,7 +25,19 @@ getenforce() { printf '%s\n' "${MODE:-Enforcing}"; }
 stat() { printf '%s\n' 'system_u:object_r:shadow_t:s0'; }
 chcon() { :; }
 sleep() { :; }
-timeout() { shift; "$@"; }
+timeout() {
+    local duration="$1" status=0
+    shift
+    if [[ "$1" == crictl && "$duration" != "${3%s}" ]]; then
+        return 1
+    fi
+    "$@" || status=$?
+    if [[ "${EXPIRE_AFTER_PULL:-false}" == true && "${4:-}" == pull && "$status" -eq 0 ]] ||
+        [[ "${EXPIRE_AFTER_START:-false}" == true && "${4:-}" == start && "$status" -eq 0 ]]; then
+        SECONDS=190
+    fi
+    return "$status"
+}
 append_unrelated_avc() {
     printf '%s\n' 'audit: avc: denied { write } comm="cat" name="acl-selinux-denial.abcdef" scontext=system_u:system_r:container_t:s0:c123,c456 tcontext=system_u:object_r:shadow_t:s0 tclass=file permissive=0' >> "$LATE_AVC_LOG"
 }
@@ -39,13 +51,17 @@ crictl() {
     local client_timeout="$2"
     shift 2
     printf '%s\n' "$*" >> "$CRI_LOG"
-    if [[ "$1" == pull ]]; then
-        [[ "$client_timeout" == 300s ]] || return 1
-    else
-        [[ "$client_timeout" == 120s ]] || return 1
-    fi
     case "$1" in
-        pull) return 0 ;;
+        pull) [[ "$client_timeout" == 60s ]] || return 1 ;;
+        stop|rm|stopp|rmp) [[ "$client_timeout" == 5s ]] || return 1 ;;
+        *) [[ "$client_timeout" == 120s ]] || return 1 ;;
+    esac
+    case "$1" in
+        pull)
+            local attempts
+            attempts=$(grep -c '^pull ' "$CRI_LOG")
+            (( attempts > ${PULL_FAILURES:-0} ))
+            ;;
         runp)
             jq -e '.linux.cgroup_parent == "system.slice" and
                    .linux.security_context.namespace_options.network == 2' "$2" > /dev/null || return 1
@@ -119,6 +135,23 @@ check_case() {
 }
 
 check_case 'confined read is denied' 0 'Enforcing SELinux denied container_t read of shadow_t'
+PULL_FAILURES=1
+export PULL_FAILURES
+check_case 'one failed pull retries successfully' 0 'Enforcing SELinux denied container_t read of shadow_t'
+[[ $(grep -c '^pull ' "$CRI_LOG") == 2 ]]
+PULL_FAILURES=2
+export PULL_FAILURES
+check_case 'pull attempts are bounded' 1 'Could not pull SELinux probe image after 2 attempts'
+[[ $(grep -c '^pull ' "$CRI_LOG") == 2 ]]
+unset PULL_FAILURES
+EXPIRE_AFTER_PULL=true
+export EXPIRE_AFTER_PULL
+check_case 'CRI work fails before using cleanup reserve' 1 'SELinux probe CRI deadline exceeded'
+unset EXPIRE_AFTER_PULL
+EXPIRE_AFTER_START=true
+export EXPIRE_AFTER_START
+check_case 'expired CRI budget still cleans up the container and sandbox' 1 'SELinux probe CRI deadline exceeded'
+unset EXPIRE_AFTER_START
 READ_EXIT=0
 export READ_EXIT
 check_case 'unexpectedly allowed read fails' 1 'Confined read was not denied as expected (exit 0)'

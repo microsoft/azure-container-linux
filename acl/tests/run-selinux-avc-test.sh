@@ -136,7 +136,7 @@ fi
 # the probe's narrowly identified AVCs.
 check_enforced_denial() (
     local file context directory image pod_config container_config sandbox_id="" container_id=""
-    local state status logs attempt
+    local state status logs attempt deadline=$((SECONDS + 200))
     for tool in crictl chcon stat mktemp jq timeout; do
         command -v "$tool" &>/dev/null || {
             echo "❌ FAILED: $tool command not found"
@@ -150,18 +150,37 @@ check_enforced_denial() (
         return 1
     }
     cri() {
-        crictl --timeout 120s "$@"
+        local duration=120 remaining status
+        [[ "$1" == pull ]] && duration=60
+        remaining=$((deadline - SECONDS - 20))
+        if ((remaining <= 0)); then
+            echo "❌ FAILED: SELinux probe CRI deadline exceeded" >&2
+            return 1
+        fi
+        if ((duration > remaining)); then
+            duration=$remaining
+        fi
+        timeout "$duration" crictl --timeout "${duration}s" "$@" || {
+            status=$?
+            if ((status == 124)); then
+                echo "❌ FAILED: crictl $1 timed out after ${duration}s" >&2
+            fi
+            return "$status"
+        }
+    }
+    cleanup_cri() {
+        timeout 5 crictl --timeout 5s "$@"
     }
     cleanup_probe() {
         local exit_status=$? cleanup_status=0
         trap - EXIT
         if [ -n "$container_id" ]; then
-            cri stop -t 2 "$container_id" > /dev/null || cleanup_status=1
-            cri rm "$container_id" > /dev/null || cleanup_status=1
+            cleanup_cri stop -t 2 "$container_id" > /dev/null || cleanup_status=1
+            cleanup_cri rm "$container_id" > /dev/null || cleanup_status=1
         fi
         if [ -n "$sandbox_id" ]; then
-            cri stopp "$sandbox_id" > /dev/null || cleanup_status=1
-            cri rmp "$sandbox_id" > /dev/null || cleanup_status=1
+            cleanup_cri stopp "$sandbox_id" > /dev/null || cleanup_status=1
+            cleanup_cri rmp "$sandbox_id" > /dev/null || cleanup_status=1
         fi
         rm -f -- "$file" "$directory/pod.json" "$directory/container.json" "$directory/probe.log" || cleanup_status=1
         rmdir -- "$directory" || cleanup_status=1
@@ -186,15 +205,16 @@ check_enforced_denial() (
     }
 
     image='mcr.microsoft.com/azurelinux/base/nginx:1'
-    for attempt in 1 2 3; do
-        if timeout 300 crictl --timeout 300s pull "$image" > /dev/null; then
+    # Two 60s pulls with a short backoff leave time for CRI startup and cleanup.
+    for attempt in 1 2; do
+        if cri pull "$image" > /dev/null; then
             break
         fi
-        if [ "$attempt" -eq 3 ]; then
+        if [ "$attempt" -eq 2 ]; then
             echo "❌ FAILED: Could not pull SELinux probe image after $attempt attempts"
             return 1
         fi
-        sleep $((15 * attempt))
+        sleep 10
     done
 
     pod_config="$directory/pod.json"

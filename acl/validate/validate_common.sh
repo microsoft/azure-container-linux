@@ -294,8 +294,8 @@ run_scripts_via_console() {
                     # Both pull retry windows take up to 1920s; allow startup, assertions, and cleanup too.
                     script_timeout=2700
                 elif [[ "${script##*/}" == "run-selinux-avc-test.sh" ]]; then
-                    # The slow ARM64 probe took 78s; fail stalled CRI operations within three minutes.
-                    script_timeout=180
+                    # The guest bounds CRI work to 200s; leave room for console setup and the final AVC scan.
+                    script_timeout=240
                 fi
 
                 if ! run_command_via_console_qemu "$vm_name" "$remote_cmd" "$VM_CONSOLE_USER" "$VM_CONSOLE_PASSWORD" "$script_timeout"; then
