@@ -1,13 +1,13 @@
 %global debug_package %{nil}
 %define upstream_name containerd
 %define pmc_base_version 2.3.7
-%define pmc_base_release 1
+%define pmc_base_release 2
 %define commit_hash 6f589cf13dc01a5b493911355427e05b2ff005d7
 
 Summary: Industry-standard container runtime
 Name: %{upstream_name}2
 Version: 2.3.7
-Release: 3%{?dist}
+Release: 4%{?dist}
 License: ASL 2.0
 Group: Tools/Container
 URL: https://www.containerd.io
@@ -28,8 +28,12 @@ Patch6:  CVE-2026-78660.patch
 Patch7:  CVE-2026-78669.patch
 Patch8:  CVE-2026-97032.patch
 Patch9:  CVE-2026-81870.patch
-Patch10: erofs-signed-dmverity.patch
-Patch11: erofs-newest-referrer.patch
+Patch10: CVE-2026-116585.patch
+Patch11: CVE-2026-116586.patch
+Patch12: CVE-2026-116587.patch
+Patch13: CVE-2026-116591.patch
+
+Patch100: erofs-dmverity-referrers.patch
 
 %{?systemd_requires}
 
@@ -110,6 +114,11 @@ fi
 %dir /opt/containerd/lib
 
 %changelog
+* Mon Nov 30 2026 Dallas Delaney <dadelan@microsoft.com> - 2.3.7-4
+- Update the signed EROFS patch with fixes for unsigned fallback and race condition fixes
+- Backport Azure Linux 2.3.7-2 fixes for CVE-2026-116585, CVE-2026-116586,
+  CVE-2026-116587, and CVE-2026-116591
+
 * Fri Nov 13 2026 Dallas Delaney <dadelan@microsoft.com> - 2.3.7-3
 - Select the newest dm-verity referrer and tolerate malformed optional metadata
 - Include layer signature digests in signed EROFS snapshot keys
