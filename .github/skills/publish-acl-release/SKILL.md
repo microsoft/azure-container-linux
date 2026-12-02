@@ -26,10 +26,9 @@ prepare a reviewable Markdown file, then publish its reviewed contents after
 the user explicitly approves that file, version, baseline, and target commit.
 Creating a draft file is **not** approval to create a GitHub release. Never
 publish in the same turn that first presents the draft.
-A new image version gets its own GitHub Release, even if it reuses the ACL
-source commit of an earlier release; that release does not cover it. Notes must
-capture verified user-facing changes from both ACL source and build/publishing
-pipelines, not internal scaffolding.
+An existing release at the same ACL source commit does not cover a different
+image version. Notes must capture verified user-facing changes from both ACL
+source and build/publishing pipelines, not internal scaffolding.
 
 Use [`scripts/verify_release.py`](scripts/verify_release.py) for deterministic
 package comparison, RPM epoch/version normalization, multiversion handling,

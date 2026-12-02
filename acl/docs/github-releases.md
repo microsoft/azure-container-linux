@@ -3,12 +3,9 @@
 The [publish-acl-release skill](../../.github/skills/publish-acl-release/SKILL.md)
 helps a maintainer draft and publish a GitHub Release after a new ACL **image
 version** is published to production for AKS to use. The skill asks you to
-confirm this before it starts. When you can, publish the release before
-[AgentBaker](https://github.com/Azure/AgentBaker) picks up the image, so
-AgentBaker can use the release notes. A new image version gets its own release
-even if it reuses an earlier release's ACL source commit. The skill is a review
-procedure, not an automatic release workflow: it does not publish on merge or on
-a schedule.
+confirm this before it starts. A new image version still needs a release when
+it reuses an earlier ACL source commit. The skill is a review procedure, not an
+automatic release workflow: it does not publish on merge or on a schedule.
 
 ## Before starting
 
