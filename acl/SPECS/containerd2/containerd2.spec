@@ -7,7 +7,7 @@
 Summary: Industry-standard container runtime
 Name: %{upstream_name}2
 Version: 2.3.7
-Release: 4%{?dist}
+Release: 5%{?dist}
 License: ASL 2.0
 Group: Tools/Container
 URL: https://www.containerd.io
@@ -18,6 +18,10 @@ Source0: https://github.com/containerd/containerd/archive/v%{version}.tar.gz#/%{
 Source1: containerd.service
 Source2: containerd.toml
 
+%global acl_srcdir %{upstream_name}-acl-%{version}
+%global acl_libexecdir %{_libexecdir}/containerd-acl
+
+# Patch numbers 100 and above apply only to the ACL daemon.
 Patch0:  multi-snapshotters-support.patch
 Patch1:  tardev-support.patch
 Patch2:  fix-TestCgroupNamespace-cgroupv1.patch
@@ -67,19 +71,36 @@ low-level storage and network attachments, etc.
 containerd is designed to be embedded into a larger system, rather than being
 used directly by developers or end-users.
 
+%package acl
+Summary: Containerd daemon with ACL signed EROFS support
+Requires: %{name}%{?_isa} = %{version}-%{release}
+
+%description acl
+Alternate containerd daemon for Azure Container Linux with signed EROFS
+referrer support.
+
 %prep
-%autosetup -p1 -n %{upstream_name}-%{version}
+%setup -q -c -T -n %{acl_srcdir}
+%autosetup -n %{upstream_name}-%{version} -N
+%autopatch -p1 -M 99
+cp -a . "../%{acl_srcdir}/"
+(
+    cd "../%{acl_srcdir}"
+    %autopatch -p1 -m 100
+)
 
 %build
 export BUILDTAGS="-mod=vendor"
 # Go 1.26 requires this experiment for cgo-less OpenSSL systemcrypto.
 export GOEXPERIMENT=ms_nocgo_opensslcrypto
 make VERSION="%{version}" REVISION="%{commit_hash}" binaries man
+make -C "../%{acl_srcdir}" VERSION="%{version}" REVISION="%{commit_hash}" bin/containerd
 
 %check
 export BUILDTAGS="-mod=vendor"
 export GOEXPERIMENT=ms_nocgo_opensslcrypto
 make VERSION="%{version}" REVISION="%{commit_hash}" test
+make -C "../%{acl_srcdir}" VERSION="%{version}" REVISION="%{commit_hash}" test
 
 %install
 make VERSION="%{version}" REVISION="%{commit_hash}" DESTDIR="%{buildroot}" PREFIX="/usr" install install-man
@@ -88,6 +109,8 @@ mkdir -p %{buildroot}/%{_unitdir}
 install -D -p -m 0644 %{SOURCE1} %{buildroot}%{_unitdir}/containerd.service
 install -D -p -m 0644 %{SOURCE2} %{buildroot}%{_sysconfdir}/containerd/config.toml
 install -vdm 755 %{buildroot}/opt/containerd/{bin,lib}
+install -D -p -m 0755 "../%{acl_srcdir}/bin/containerd" \
+    "%{buildroot}%{acl_libexecdir}/containerd"
 
 %post
 %systemd_post containerd.service
@@ -113,7 +136,15 @@ fi
 %dir /opt/containerd/bin
 %dir /opt/containerd/lib
 
+%files acl
+%license LICENSE NOTICE
+%dir %{acl_libexecdir}
+%{acl_libexecdir}/containerd
+
 %changelog
+* Wed Dec 02 2026 Dallas Delaney <dadelan@microsoft.com> - 2.3.7-5
+- Build the signed EROFS daemon in containerd2-acl alongside stock containerd2.
+
 * Mon Nov 30 2026 Dallas Delaney <dadelan@microsoft.com> - 2.3.7-4
 - Update the signed EROFS patch with fixes for unsigned fallback and race condition fixes
 - Backport Azure Linux 2.3.7-2 fixes for CVE-2026-116585, CVE-2026-116586,

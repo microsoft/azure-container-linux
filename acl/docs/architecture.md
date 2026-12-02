@@ -33,6 +33,21 @@ The build system produces a base OS image (`acl_production_image.bin`) and then 
 - **QEMU/KVM qcow2** (`qemu_uefi`) — the development and CI target, used for local iteration and automated kola testing.
 - **Test image** — a variant of either format that includes additional test dependencies, used as the boot target for kola test runs.
 
+## Container Runtime
+
+The embedded containerd system extension ships RPMs `containerd2` and `containerd2-acl`. `containerd2` supplies
+the core binary, service unit, base configuration, and tools. `containerd2-acl`
+requires the matching `containerd2` build and adds the signed EROFS binary.
+
+With IPE off, `containerd.service` starts `/usr/bin/containerd` with the base
+configuration, which defaults to overlayfs. When the initramfs IPE loader
+activates audit mode, it installs a systemd drop-in. The drop-in uses
+`/usr/libexec/containerd-acl/containerd` to validate the EROFS profile and starts
+the same daemon with the generated `/run/containerd/acl-config.toml`. If profile
+validation fails in audit mode, the selector uses the base configuration without
+switching back to the stock daemon. Both modes use the same service and
+persistent containerd data root.
+
 ## Boot, Partitions, and Provisioning
 
 ### systemd-boot, UKI, and Addons
