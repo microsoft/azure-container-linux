@@ -18,77 +18,71 @@ fi
 
 echo "✓ dmesg command is available"
 
-# Capture dmesg output
-echo ""
-echo "Checking kernel ring buffer for SELinux AVC denials..."
-
-DMESG_OUTPUT=$(dmesg 2>/dev/null || true)
-
-if [ -z "$DMESG_OUTPUT" ]; then
-    echo "⚠ WARNING: dmesg returned no output (may need root privileges)"
-    echo "Attempting with sudo..."
-    DMESG_OUTPUT=$(sudo dmesg 2>/dev/null || true)
-    if [ -z "$DMESG_OUTPUT" ]; then
-        echo "❌ FAILED: Unable to read dmesg output"
-        exit 1
-    fi
-fi
-
 # Only exclude AVCs from this test's known probe, not other container_t denials.
 probe_avc='avc:[[:space:]]+denied[[:space:]]+\{[[:space:]]+read[[:space:]]+\}.*comm="cat" name="acl-selinux-denial\.[[:alnum:]]{6}".*scontext=system_u:system_r:container_t:s0(:c[0-9]+,c[0-9]+)?[[:space:]].*tcontext=[^[:space:]]*:shadow_t:s0[[:space:]].*tclass=file.*permissive=0'
-DMESG_AVC_DENIALS=$(echo "$DMESG_OUTPUT" | grep -E "avc:[[:space:]]+denied" | grep -Ev "$probe_avc" || true)
+check_avc_denials() {
+    local dmesg_output dmesg_avc_denials journal_avc_denials="" denial_count exit_code=0
 
-# Also check journalctl for AVC denials
-JOURNAL_AVC_DENIALS=""
-if command -v journalctl &>/dev/null; then
-    echo "Checking journal for SELinux AVC denials..."
-    JOURNAL_AVC_DENIALS=$(journalctl --no-pager -q -k 2>/dev/null | grep -E "avc:[[:space:]]+denied" | grep -Ev "$probe_avc" || true)
-fi
-
-# Final summary
-echo ""
-echo "========================================="
-echo "Test Summary"
-echo "========================================="
-
-EXIT_CODE=0
-
-if [ -n "$DMESG_AVC_DENIALS" ]; then
-    DENIAL_COUNT=$(echo "$DMESG_AVC_DENIALS" | wc -l)
-    echo "❌ AVC denials found in dmesg: $DENIAL_COUNT"
     echo ""
-    echo "Denial details (dmesg):"
-    echo "-----------------------------"
-    echo "$DMESG_AVC_DENIALS"
-    echo "-----------------------------"
-    EXIT_CODE=1
-else
-    echo "✅ AVC denials in dmesg: 0"
-fi
+    echo "Checking kernel ring buffer for SELinux AVC denials..."
+    dmesg_output=$(dmesg 2>/dev/null || true)
+    if [ -z "$dmesg_output" ]; then
+        echo "⚠ WARNING: dmesg returned no output (may need root privileges)"
+        echo "Attempting with sudo..."
+        dmesg_output=$(sudo dmesg 2>/dev/null || true)
+        if [ -z "$dmesg_output" ]; then
+            echo "❌ FAILED: Unable to read dmesg output"
+            return 1
+        fi
+    fi
+    dmesg_avc_denials=$(echo "$dmesg_output" | grep -E "avc:[[:space:]]+denied" | grep -Ev "$probe_avc" || true)
 
-if [ -n "$JOURNAL_AVC_DENIALS" ]; then
-    JOURNAL_COUNT=$(echo "$JOURNAL_AVC_DENIALS" | wc -l)
-    echo "❌ AVC denials found in journal: $JOURNAL_COUNT"
+    if command -v journalctl &>/dev/null; then
+        echo "Checking journal for SELinux AVC denials..."
+        journal_avc_denials=$(journalctl --no-pager -q -k 2>/dev/null | grep -E "avc:[[:space:]]+denied" | grep -Ev "$probe_avc" || true)
+    fi
+
     echo ""
-    echo "Denial details (journal):"
-    echo "-----------------------------"
-    echo "$JOURNAL_AVC_DENIALS"
-    echo "-----------------------------"
-    EXIT_CODE=1
-else
-    echo "✅ AVC denials in journal: 0"
-fi
+    echo "========================================="
+    echo "Test Summary"
+    echo "========================================="
 
-echo ""
-if [ $EXIT_CODE -eq 0 ]; then
-    echo "✅ No unexpected SELinux AVC denials detected"
-else
-    echo "❌ FAILED: SELinux AVC denials detected"
-fi
+    if [ -n "$dmesg_avc_denials" ]; then
+        denial_count=$(echo "$dmesg_avc_denials" | wc -l)
+        echo "❌ AVC denials found in dmesg: $denial_count"
+        echo ""
+        echo "Denial details (dmesg):"
+        echo "-----------------------------"
+        echo "$dmesg_avc_denials"
+        echo "-----------------------------"
+        exit_code=1
+    else
+        echo "✅ AVC denials in dmesg: 0"
+    fi
 
-if [ "$EXIT_CODE" -ne 0 ]; then
-    exit "$EXIT_CODE"
-fi
+    if [ -n "$journal_avc_denials" ]; then
+        denial_count=$(echo "$journal_avc_denials" | wc -l)
+        echo "❌ AVC denials found in journal: $denial_count"
+        echo ""
+        echo "Denial details (journal):"
+        echo "-----------------------------"
+        echo "$journal_avc_denials"
+        echo "-----------------------------"
+        exit_code=1
+    else
+        echo "✅ AVC denials in journal: 0"
+    fi
+
+    echo ""
+    if [ "$exit_code" -eq 0 ]; then
+        echo "✅ No unexpected SELinux AVC denials detected"
+    else
+        echo "❌ FAILED: SELinux AVC denials detected"
+    fi
+    return "$exit_code"
+}
+
+check_avc_denials
 
 [ "$(getenforce)" = "Enforcing" ] || {
     echo "❌ FAILED: SELinux is not enforcing"
@@ -267,3 +261,5 @@ EOF
 )
 
 check_enforced_denial
+echo "Checking for unexpected AVCs after SELinux probe cleanup..."
+check_avc_denials

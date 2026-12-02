@@ -5,18 +5,30 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 OUTPUT=$(mktemp)
 CRI_LOG=$(mktemp)
+LATE_AVC_LOG=$(mktemp)
 IPE_DIR=$(mktemp -d)
 CONFIG_PATH=$(mktemp)
-export CRI_LOG ACL_IPE_DIR="$IPE_DIR" ACL_CONTAINERD_CONFIG_PATH="$CONFIG_PATH"
-trap 'rm -f -- "$OUTPUT" "$CRI_LOG" "$CONFIG_PATH" "$IPE_DIR/policies/acl_ipe_boot_policy/active"; rmdir -- "$IPE_DIR/policies/acl_ipe_boot_policy" "$IPE_DIR/policies" "$IPE_DIR"' EXIT
+export CRI_LOG LATE_AVC_LOG ACL_IPE_DIR="$IPE_DIR" ACL_CONTAINERD_CONFIG_PATH="$CONFIG_PATH"
+trap 'rm -f -- "$OUTPUT" "$CRI_LOG" "$LATE_AVC_LOG" "$CONFIG_PATH" "$IPE_DIR/policies/acl_ipe_boot_policy/active"; rmdir -- "$IPE_DIR/policies/acl_ipe_boot_policy" "$IPE_DIR/policies" "$IPE_DIR"' EXIT
 
-dmesg() { printf '%s\n' "${DMESG_LOG:-boot completed}"; }
-journalctl() { printf '%s\n' "${JOURNAL_LOG:-}"; }
+dmesg() {
+    printf '%s\n' "${DMESG_LOG:-boot completed}"
+    [[ "${POST_AVC_SOURCE:-}" == dmesg ]] && cat "$LATE_AVC_LOG"
+    return 0
+}
+journalctl() {
+    printf '%s\n' "${JOURNAL_LOG:-}"
+    [[ "${POST_AVC_SOURCE:-}" == journal ]] && cat "$LATE_AVC_LOG"
+    return 0
+}
 getenforce() { printf '%s\n' "${MODE:-Enforcing}"; }
 stat() { printf '%s\n' 'system_u:object_r:shadow_t:s0'; }
 chcon() { :; }
 sleep() { :; }
 timeout() { shift; "$@"; }
+append_unrelated_avc() {
+    printf '%s\n' 'audit: avc: denied { write } comm="cat" name="acl-selinux-denial.abcdef" scontext=system_u:system_r:container_t:s0:c123,c456 tcontext=system_u:object_r:shadow_t:s0 tclass=file permissive=0' >> "$LATE_AVC_LOG"
+}
 containerd() {
     [[ "$1" == --config && "$2" == "$ACL_CONTAINERD_CONFIG_PATH" && "$3" == config && "$4" == dump ]] || return 1
     [[ "${CONFIG_ERROR:-false}" == false ]] || return 1
@@ -51,26 +63,41 @@ crictl() {
             [[ "${CREATE_ERROR:-false}" == false ]] || return 1
             printf '%s\n' container-123
             ;;
-        start) return 0 ;;
+        start)
+            if [[ "${POST_AVC_KIND:-}" == unrelated ]]; then
+                append_unrelated_avc
+            fi
+            return 0
+            ;;
         inspect)
             printf '{"status":{"state":"%s","exitCode":%s}}\n' \
                 "${CONTAINER_STATE:-CONTAINER_EXITED}" "${READ_EXIT:-1}"
             ;;
         logs)
+            if [[ "${POST_AVC_KIND:-}" == expected ]]; then
+                printf '%s\n' 'audit: avc: denied { read } comm="cat" name="acl-selinux-denial.abcdef" scontext=system_u:system_r:container_t:s0:c123,c456 tcontext=system_u:object_r:shadow_t:s0 tclass=file permissive=0' >> "$LATE_AVC_LOG"
+            fi
             printf '%s\n' "${PROCESS_CONTEXT:-system_u:system_r:container_t:s0:c123,c456}"
             if [[ "${READ_EXIT:-1}" -ne 0 ]]; then
                 printf 'cat: /acl-selinux-denial: %s\n' "${READ_ERROR:-Permission denied}" >&2
             fi
             ;;
-        stop|rm|stopp|rmp) return 0 ;;
+        rmp)
+            if [[ "${POST_AVC_KIND:-}" == cleanup ]]; then
+                append_unrelated_avc
+            fi
+            return 0
+            ;;
+        stop|rm|stopp) return 0 ;;
         *) echo "Unexpected crictl invocation: $*" >&2; return 1 ;;
     esac
 }
-export -f dmesg journalctl getenforce stat chcon sleep timeout containerd crictl
+export -f dmesg journalctl getenforce stat chcon sleep timeout append_unrelated_avc containerd crictl
 
 check_case() {
     local name="$1" expected_status="$2" expected_output="$3" expect_cri="${4:-true}" status=0
     : > "$CRI_LOG"
+    : > "$LATE_AVC_LOG"
     bash "$SCRIPT_DIR/run-selinux-avc-test.sh" > "$OUTPUT" 2>&1 || status=$?
     if [[ "$status" -ne "$expected_status" ]] || ! grep -Fq "$expected_output" "$OUTPUT"; then
         printf 'FAIL: %s (status %s, expected %s)\n' "$name" "$status" "$expected_status" >&2
@@ -146,6 +173,22 @@ check_case 'unrelated journal AVC still fails' 1 'AVC denials found in journal: 
 DMESG_LOG='boot completed'
 JOURNAL_LOG=''
 export DMESG_LOG JOURNAL_LOG
+POST_AVC_SOURCE=dmesg
+POST_AVC_KIND=expected
+export POST_AVC_SOURCE POST_AVC_KIND
+check_case 'expected probe read AVC after startup is excluded' 0 'Enforcing SELinux denied container_t read of shadow_t'
+POST_AVC_KIND=unrelated
+export POST_AVC_KIND
+check_case 'unexpected AVC during startup fails post-probe dmesg scan' 1 'AVC denials found in dmesg: 1'
+POST_AVC_SOURCE=journal
+export POST_AVC_SOURCE
+check_case 'unexpected AVC during startup fails post-probe journal scan' 1 'AVC denials found in journal: 1'
+POST_AVC_SOURCE=dmesg
+POST_AVC_KIND=cleanup
+export POST_AVC_SOURCE POST_AVC_KIND
+check_case 'unexpected AVC during cleanup fails post-probe scan' 1 'AVC denials found in dmesg: 1'
+unset POST_AVC_SOURCE POST_AVC_KIND
+
 mkdir -p "$IPE_DIR/policies/acl_ipe_boot_policy"
 printf '1\n' > "$IPE_DIR/policies/acl_ipe_boot_policy/active"
 check_case 'active IPE EROFS skips only denial probe' 0 'SKIPPED: SELinux denied-read probe with IPE EROFS CRI' false
