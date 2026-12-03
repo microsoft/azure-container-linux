@@ -169,11 +169,13 @@ if [[ -z ${stat} ]] ; then
     gpg_volumes=()
     gnupg_ssh_gcloud_mount_opts gpg_volumes
 
+    pull_flags=()
     if [[ -z ${custom_image} ]]; then
         (
-            source ci-automation/ci_automation_common.sh
+            source ci-automation/ci_automation_common.sh || exit $?
             docker_image_from_registry_or_buildcache "flatcar-sdk-${arch}" "${docker_sdk_vernum}"
-        )
+        ) || exit $?
+        pull_flags=( --pull=never )
     else
         # We could split the container_image_name in parts to call docker_image_from_registry_or_buildcache
         # bur for now just try to ensure that we use the latest image if using a container registry,
@@ -183,6 +185,7 @@ if [[ -z ${stat} ]] ; then
     fi
 
     docker_flags=(
+        "${pull_flags[@]}"
         "${tty[@]}"
         -i
         --mount type=tmpfs,destination=/tmp

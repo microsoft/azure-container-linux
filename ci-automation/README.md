@@ -10,6 +10,14 @@ Notable exceptions are "SDK Bootstrap" (`sdk.sh`) which only creates an SDK tarb
 The container images are self-contained and aim for ease of reproducibility.
 All steps make use of a "build cache" server for pulling (https) build inputs and for pushing (rsync) artifacts.
 
+If the SDK registry pull fails, the build tries the build cache and then the
+release mirror. A missing `.tar.zst` on both sources allows a legacy `.tar.gz`
+lookup; a broken transfer does not. Transient transfers restart from an empty
+file, up to three attempts per URL with a shared 45-minute download budget.
+Before Docker sees any bytes, the build checks the archive against the SHA512
+in the publishing HTTPS endpoint's `.DIGESTS` file and tests decompression.
+This detects incomplete or corrupt transfers; it is not a publisher signature.
+
 Test automation is provided alongside build automation, following the same design principles.
 
 Please refer to the individual scripts for prerequisites, input parameters, and outputs.
