@@ -23,6 +23,11 @@ dropin_dir="${rootfs}/usr/lib/systemd/system/containerd.service.d"
 wants_dir="${rootfs}/usr/lib/systemd/system/multi-user.target.wants"
 profile_dir="$(dirname "${BASH_SOURCE[0]}")/additional_files/containerd2"
 
+case "${BOARD:-}" in
+  amd64-usr|arm64-usr) platform_arch="${BOARD%%-*}" ;;
+  *) echo ">>> ERROR: $0: unsupported board '${BOARD:-}'" >&2; exit 1 ;;
+esac
+
 if [[ ! -f "${unit}" ]]; then
   echo ">>> ERROR: $0: Azure Linux containerd unit not found at ${unit}" >&2
   exit 1
@@ -56,9 +61,10 @@ sed -E 's/^([[:space:]]*)SystemdCgroup[[:space:]]*=.*/\1SystemdCgroup = false/' 
   "${acl_config}" > "${acl_cgroupfs_config}"
 chmod 0644 "${acl_cgroupfs_config}"
 
-# Add the EROFS containerd configuration. The IPE loader activates it at boot.
+# Render only the boot-activated EROFS profile for the target board, not the build host.
 install -Dpm 0644 "${profile_dir}/containerd-acl-erofs.toml" \
   "${rootfs}/usr/share/containerd/acl-erofs.toml"
+sed -i "s/@PLATFORM_ARCH@/${platform_arch}/g" "${rootfs}/usr/share/containerd/acl-erofs.toml"
 install -Dpm 0755 "${profile_dir}/containerd-acl-select-profile" \
   "${rootfs}/usr/libexec/containerd/acl-select-profile"
 

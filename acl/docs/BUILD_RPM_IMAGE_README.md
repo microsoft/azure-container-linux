@@ -232,17 +232,17 @@ and signature credential; slot-named addons elsewhere are rejected.
 On opted-in images, missing or invalid signatures prevent normal boot of
 that entry, even when runtime IPE is off or IMDS is unavailable.
 
-IPE activation triggers a containerd systemd drop-in that imports
-a base config (AgentBaker's on AKS nodes) merged with
-`/usr/share/containerd/acl-erofs.toml`, which selects EROFS as the CRI
-and snapshotter plugins and enables the flag to discover dm-verity OCI
-referrers. This requires a matching containerd RPM with signed EROFS referrer
-support. Disabled IPE leaves the base config selected. If the merged profile is
-incompatible with signed EROFS, confirmed IPE `enforce=0` selects the base
-config as a fallback, without signed-referrer support. The selector checks
-flag support in `containerd config default` before validating the merged
-configuration and reports unsupported binaries separately from configuration-read
-failures.
+IPE activation triggers a containerd systemd drop-in that imports the base
+config (AgentBaker's on AKS nodes) followed by
+`/usr/share/containerd/acl-erofs.toml`. The EROFS profile enables native
+signed dm-verity layers in the EROFS differ, leaves unsigned layers supported
+with `dmverity_mode = "auto"`, and prefers the `erofs-signed` image variant for
+the `runc` handler on the target architecture. This requires a matching
+containerd RPM; it does not use OCI referrer discovery. Disabled IPE leaves the
+base config selected. If the merged profile is incompatible, confirmed IPE
+`enforce=0` selects the base config as a fallback. The selector checks
+`containerd config default` for native signed EROFS support before validating
+the merged configuration.
 
 The GitHub PR entrypoint (`.pipelines/github-pr-validation.yml`) opts into IPE
 audit with ephemeral signing for both AMD64 and ARM64 Azure builds. It runs the

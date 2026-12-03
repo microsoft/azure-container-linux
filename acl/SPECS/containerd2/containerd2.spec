@@ -2,12 +2,13 @@
 %define upstream_name containerd
 %define pmc_base_version 2.3.7
 %define pmc_base_release 1
-%define commit_hash 6f589cf13dc01a5b493911355427e05b2ff005d7
+# Exact vendored source tree reconstructed in %prep from the upstream tarball.
+%define commit_hash 30ceb4e356c26fbdab480b73ecfb6d775f99a0dd
 
 Summary: Industry-standard container runtime
 Name: %{upstream_name}2
 Version: 2.3.7
-Release: 3%{?dist}
+Release: 4%{?dist}
 License: ASL 2.0
 Group: Tools/Container
 URL: https://www.containerd.io
@@ -17,6 +18,8 @@ Distribution: Azure Linux
 Source0: https://github.com/containerd/containerd/archive/v%{version}.tar.gz#/%{upstream_name}-%{version}.tar.gz
 Source1: containerd.service
 Source2: containerd.toml
+# From internal/erofssigned/testdata/ at %{commit_hash}; GNU patch cannot add binary blobs.
+Source3: prism-native.erofs
 
 Patch0:  multi-snapshotters-support.patch
 Patch1:  tardev-support.patch
@@ -28,8 +31,15 @@ Patch6:  CVE-2026-78660.patch
 Patch7:  CVE-2026-78669.patch
 Patch8:  CVE-2026-97032.patch
 Patch9:  CVE-2026-81870.patch
-Patch10: erofs-signed-dmverity.patch
-Patch11: erofs-newest-referrer.patch
+# Complete the Azure Linux 3.0-dev 2.3.7-2 baseline (65f97fbb83030d823211eb4331cdaf68852cce59).
+Patch10: CVE-2026-116585.patch
+Patch11: CVE-2026-116586.patch
+Patch12: CVE-2026-116587.patch
+Patch13: CVE-2026-116591.patch
+# Backport CRI runtime-platform selection and match the pulled manifest at create time.
+Patch14: cri-runtime-platform-pull.patch
+Patch15: cri-resolved-image-config.patch
+Patch16: erofs-native-signed-dmverity.patch
 
 %{?systemd_requires}
 
@@ -65,6 +75,7 @@ used directly by developers or end-users.
 
 %prep
 %autosetup -p1 -n %{upstream_name}-%{version}
+install -Dpm 0644 %{SOURCE3} internal/erofssigned/testdata/prism-native.erofs
 
 %build
 export BUILDTAGS="-mod=vendor"
@@ -110,6 +121,10 @@ fi
 %dir /opt/containerd/lib
 
 %changelog
+* Thu Dec 03 2026 Dallas Delaney <dadelan@microsoft.com> - 2.3.7-4
+- Complete the Azure Linux 2.3.7-2 development patch baseline
+- Backport CRI runtime-platform selection and replace referrer discovery with native signed EROFS
+
 * Fri Nov 13 2026 Dallas Delaney <dadelan@microsoft.com> - 2.3.7-3
 - Select the newest dm-verity referrer and tolerate malformed optional metadata
 - Include layer signature digests in signed EROFS snapshot keys

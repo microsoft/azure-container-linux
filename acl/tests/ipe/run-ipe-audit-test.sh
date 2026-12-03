@@ -531,27 +531,38 @@ containerd_cmdline="$(tr '\0' ' ' < "/proc/${containerd_pid}/cmdline")" ||
     fail "containerd is not using the IPE-selected config"
 containerd_defaults="$(/usr/bin/containerd config default)" ||
     fail "could not read containerd's default configuration"
-if grep -Eq '^[[:space:]]*enable_dmverity_referrers[[:space:]]*=' <<< "${containerd_defaults}"; then
+if grep -Eq '^[[:space:]]*signed_dmverity_erofs[[:space:]]*=' <<< "${containerd_defaults}"; then
+    case "$(uname -m)" in
+        x86_64) platform_arch=amd64 ;;
+        aarch64) platform_arch=arm64 ;;
+        *) fail "unsupported signed EROFS architecture" ;;
+    esac
     if ! /usr/bin/containerd --config /run/containerd/acl-config.toml config dump |
-        awk '
+        awk -v expected_platform="linux(+erofs-signed)/${platform_arch}" '
             {
                 gsub(/\047/, "\"")
                 sub(/^[[:space:]]+/, "")
                 sub(/[[:space:]]+$/, "")
             }
             /^\[/ { section = $0 }
+            section == "[plugins.\"io.containerd.differ.v1.erofs\"]" &&
+                /^signed_dmverity_erofs =/ { signed = ($0 == "signed_dmverity_erofs = true") }
             section == "[plugins.\"io.containerd.snapshotter.v1.erofs\"]" &&
-                /^enable_dmverity_referrers =/ { referrers = ($0 == "enable_dmverity_referrers = true") }
+                /^dmverity_mode =/ { dmverity = ($0 == "dmverity_mode = \"auto\"") }
             section == "[plugins.\"io.containerd.cri.v1.images\"]" &&
                 /^snapshotter =/ { snapshotter = ($0 == "snapshotter = \"erofs\"") }
+            section == "[plugins.\"io.containerd.cri.v1.images\".runtime_platforms.runc]" {
+                if (/^platform =/) platform = ($0 == "platform = \"" expected_platform "\"")
+                if (/^snapshotter =/) runtime_snapshotter = ($0 == "snapshotter = \"erofs\"")
+            }
             section == "[plugins.\"io.containerd.service.v1.diff-service\"]" &&
                 /^default =/ { differ = ($0 == "default = [\"erofs\", \"walking\"]") }
-            END { if (!referrers || !snapshotter || !differ) exit 1 }
+            END { if (!signed || !dmverity || !snapshotter || !platform || !runtime_snapshotter || !differ) exit 1 }
         '; then
         fail "effective containerd config does not enable the expected EROFS profile."
     fi
 else
-    echo "Containerd lacks dm-verity referrer support. Skipping EROFS config assertion."
+    echo "Containerd lacks native signed EROFS support. Skipping EROFS config assertion."
 fi
 
 policy="$(cat "${POLICY_DIR}/policy")"

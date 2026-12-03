@@ -1,0 +1,513 @@
+From f786f4916f458816c7c39b8671688a3e92f714a7 Mon Sep 17 00:00:00 2001
+From: Dallas Delaney <dadelan@microsoft.com>
+Date: Thu, 3 Dec 2026 00:01:14 +0000
+Subject: [PATCH] cri: select the resolved image config at container creation
+
+Adapt the create and retry-unpack behavior of containerd/containerd#14605 (cec39b42b203cecf855f8df5f7a158391052ecb6). Select the manifest for the resolved CRI config ID using the persisted pull platform or the client default. Use that manifest for workloads and pause, preserving it during retry-unpack.
+
+Keep the 2.3.7 image store and resolver, without the draft per-handler variant lifecycle, and leave the image-volume lookup and key on the existing path.
+
+Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>
+Copilot-Session: 3ee5a7a9-81c1-4429-89fd-c54c9bcb1db6
+
+diff --git a/internal/cri/opts/container.go b/internal/cri/opts/container.go
+index 563d2a9835..e73bc35ecb 100644
+--- a/internal/cri/opts/container.go
++++ b/internal/cri/opts/container.go
+@@ -65,7 +65,10 @@ func unpackImage(ctx context.Context, client *containerd.Client, i containerd.Im
+ 	}
+ 	defer done(ctx)
+ 
+-	matcher := platforms.Default()
++	matcher := i.Platform()
++	if matcher == nil {
++		matcher = platforms.Default()
++	}
+ 
+ 	capabilities, err := client.GetSnapshotterCapabilities(ctx, snapshotter)
+ 	if err != nil {
+diff --git a/internal/cri/server/container_image_mount.go b/internal/cri/server/container_image_mount.go
+index c319179214..1b90d4d2fd 100644
+--- a/internal/cri/server/container_image_mount.go
++++ b/internal/cri/server/container_image_mount.go
+@@ -92,13 +92,16 @@ func (c *criService) mutateImageMount(
+ 	if err != nil {
+ 		return fmt.Errorf("failed to resolve image %q: %w", ref, err)
+ 	}
+-	containerdImage, err := c.toContainerdImage(ctx, image)
++	if len(image.References) == 0 {
++		return fmt.Errorf("invalid image with no reference %q", image.ID)
++	}
++	record, err := c.client.ImageService().Get(ctx, image.References[0])
+ 	if err != nil {
+ 		return fmt.Errorf("failed to get image from containerd %q: %w", image.ID, err)
+ 	}
+ 
+-	// This is a digest of the manifest
+-	imageID := containerdImage.Target().Digest.Encoded()
++	// Keep the stored target digest as the image-volume key.
++	imageID := record.Target.Digest.Encoded()
+ 
+ 	target := c.getImageVolumeHostPath(sandboxID, imageID)
+ 
+diff --git a/internal/cri/server/helpers.go b/internal/cri/server/helpers.go
+index e0e83e6f5d..22c6cfbb68 100644
+--- a/internal/cri/server/helpers.go
++++ b/internal/cri/server/helpers.go
+@@ -34,6 +34,7 @@ import (
+ 	containerd "github.com/containerd/containerd/v2/client"
+ 	"github.com/containerd/containerd/v2/core/containers"
+ 	criconfig "github.com/containerd/containerd/v2/internal/cri/config"
++	criimages "github.com/containerd/containerd/v2/internal/cri/server/images"
+ 	containerstore "github.com/containerd/containerd/v2/internal/cri/store/container"
+ 	imagestore "github.com/containerd/containerd/v2/internal/cri/store/image"
+ 	"github.com/containerd/errdefs"
+@@ -167,11 +168,7 @@ func criContainerStateToString(state runtime.ContainerState) string {
+ 
+ // toContainerdImage converts an image object in image store to containerd image handler.
+ func (c *criService) toContainerdImage(ctx context.Context, image imagestore.Image) (containerd.Image, error) {
+-	// image should always have at least one reference.
+-	if len(image.References) == 0 {
+-		return nil, fmt.Errorf("invalid image with no reference %q", image.ID)
+-	}
+-	return c.client.GetImage(ctx, image.References[0])
++	return criimages.ResolveImageForConfig(ctx, c.client, image)
+ }
+ 
+ // getUserFromImage gets uid or user name of the image user.
+diff --git a/internal/cri/server/images/pull_platform_test.go b/internal/cri/server/images/pull_platform_test.go
+new file mode 100644
+index 0000000000..75b06d29bd
+--- /dev/null
++++ b/internal/cri/server/images/pull_platform_test.go
+@@ -0,0 +1,173 @@
++/*
++   Copyright The containerd Authors.
++
++   Licensed under the Apache License, Version 2.0 (the "License");
++   you may not use this file except in compliance with the License.
++   You may obtain a copy of the License at
++
++       http://www.apache.org/licenses/LICENSE-2.0
++
++   Unless required by applicable law or agreed to in writing, software
++   distributed under the License is distributed on an "AS IS" BASIS,
++   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++   See the License for the specific language governing permissions and
++   limitations under the License.
++*/
++
++package images
++
++import (
++	"context"
++	"testing"
++
++	introspectionapi "github.com/containerd/containerd/api/services/introspection/v1"
++	containerd "github.com/containerd/containerd/v2/client"
++	"github.com/containerd/containerd/v2/core/containers"
++	"github.com/containerd/containerd/v2/core/diff"
++	"github.com/containerd/containerd/v2/core/images"
++	"github.com/containerd/containerd/v2/core/images/imagetest"
++	"github.com/containerd/containerd/v2/core/introspection"
++	"github.com/containerd/containerd/v2/core/leases"
++	"github.com/containerd/containerd/v2/core/mount"
++	"github.com/containerd/containerd/v2/core/snapshots"
++	crilabels "github.com/containerd/containerd/v2/internal/cri/labels"
++	criopts "github.com/containerd/containerd/v2/internal/cri/opts"
++	imagestore "github.com/containerd/containerd/v2/internal/cri/store/image"
++	"github.com/containerd/containerd/v2/plugins/snapshots/native"
++	"github.com/containerd/errdefs"
++	"github.com/containerd/platforms"
++	"github.com/opencontainers/go-digest"
++	"github.com/opencontainers/image-spec/specs-go"
++	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
++	"github.com/stretchr/testify/require"
++)
++
++func TestResolveImageForConfig(t *testing.T) {
++	ctx := leases.WithLease(t.Context(), "test")
++	cs := imagetest.NewContentStore(ctx, t)
++	makeChild := func(platform ocispec.Platform, name string) (imagetest.Content, digest.Digest, digest.Digest) {
++		t.Helper()
++		layer := cs.Blob(ocispec.MediaTypeImageLayer, []byte(name)).Descriptor
++		cfg := cs.JSONObject(ocispec.MediaTypeImageConfig, ocispec.Image{
++			Platform: platform,
++			RootFS:   ocispec.RootFS{Type: "layers", DiffIDs: []digest.Digest{layer.Digest}},
++		}).Descriptor
++		manifest := cs.JSONObject(ocispec.MediaTypeImageManifest, ocispec.Manifest{
++			Versioned: specs.Versioned{SchemaVersion: 2},
++			Config:    cfg,
++			Layers:    []ocispec.Descriptor{layer},
++		})
++		return imagetest.AddPlatform(manifest, platform), cfg.Digest, layer.Digest
++	}
++	standard := platforms.MustParse("linux/amd64")
++	preferred := platforms.MustParse("linux(+example)/amd64")
++	tar, tarCfg, tarLayer := makeChild(standard, "default")
++	other, otherCfg, otherLayer := makeChild(preferred, "preferred")
++	target := cs.JSONObject(ocispec.MediaTypeImageIndex, ocispec.Index{
++		Versioned: specs.Versioned{SchemaVersion: 2},
++		Manifests: []ocispec.Descriptor{tar.Descriptor, other.Descriptor},
++	}).Descriptor
++
++	for _, tc := range []struct {
++		name        string
++		label       string
++		wantConfig  digest.Digest
++		wantTarget  digest.Digest
++		wantDiffID  digest.Digest
++		notSelected digest.Digest
++		movedAlias  bool
++		wantError   string
++	}{
++		{name: "default", wantConfig: tarCfg, wantTarget: tar.Descriptor.Digest, wantDiffID: tarLayer, notSelected: otherLayer},
++		{name: "platform-from-pull", label: platforms.FormatAll(preferred), wantConfig: otherCfg, wantTarget: other.Descriptor.Digest, wantDiffID: otherLayer, notSelected: tarLayer},
++		{name: "resolved-config-not-preferred", label: platforms.FormatAll(preferred), wantConfig: tarCfg, wantTarget: tar.Descriptor.Digest, wantDiffID: tarLayer, notSelected: otherLayer},
++		{name: "moved-alias", label: platforms.FormatAll(preferred), wantConfig: otherCfg, wantTarget: other.Descriptor.Digest, wantDiffID: otherLayer, notSelected: tarLayer, movedAlias: true},
++		{name: "missing-config", label: platforms.FormatAll(preferred), wantConfig: digest.FromString("not in the index"), wantError: "no matching manifest"},
++		{name: "incompatible-platform", wantConfig: otherCfg, wantError: "no matching manifest"},
++		{name: "invalid-label", label: "linux(+)/amd64/not-a-platform", wantConfig: tarCfg, wantError: "get platform for image"},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			// A fresh client and snapshotter see only the stored index, labels and
++			// content. Creating the snapshot must unpack the same child as lookup.
++			record := images.Image{Name: "example.com/pause:test", Target: target}
++			if tc.label != "" {
++				record.Labels = map[string]string{crilabels.ImagePlatformLabelKey: tc.label}
++			}
++			refs := []string{record.Name}
++			store := pullPlatformImageStore{records: map[string]images.Image{record.Name: record}}
++			if tc.movedAlias {
++				moved := images.Image{Name: "example.com/pause:moved", Target: tar.Descriptor}
++				store.records[moved.Name] = moved
++				refs = append([]string{moved.Name}, refs...)
++			}
++			sn, err := native.NewSnapshotter(t.TempDir())
++			require.NoError(t, err)
++			t.Cleanup(func() { require.NoError(t, sn.Close()) })
++			cl, err := containerd.New("",
++				containerd.WithDefaultPlatform(platforms.Only(standard)),
++				containerd.WithServices(
++					containerd.WithImageStore(&store),
++					containerd.WithContentStore(cs.Store),
++					containerd.WithSnapshotters(map[string]snapshots.Snapshotter{"native": sn}),
++					containerd.WithDiffService(&pullPlatformDiffService{}),
++					containerd.WithIntrospectionService(&pullPlatformIntrospection{}),
++				),
++			)
++			require.NoError(t, err)
++
++			image, err := ResolveImageForConfig(ctx, cl, imagestore.Image{ID: tc.wantConfig.String(), References: refs})
++			if tc.wantError != "" {
++				require.ErrorContains(t, err, tc.wantError)
++				if tc.wantError == "no matching manifest" {
++					require.ErrorIs(t, err, errdefs.ErrNotFound)
++				}
++				return
++			}
++			require.NoError(t, err)
++			require.Equal(t, tc.wantTarget, image.Target().Digest)
++			stored, err := cl.ImageService().Get(ctx, record.Name)
++			require.NoError(t, err)
++			require.Equal(t, target, stored.Target)
++			cfg, err := image.Config(ctx)
++			require.NoError(t, err)
++			require.Equal(t, tc.wantConfig, cfg.Digest)
++
++			c := &containers.Container{Snapshotter: "native"}
++			require.NoError(t, criopts.WithNewSnapshot("sandbox", image, false)(ctx, cl, c))
++			info, err := sn.Stat(ctx, c.SnapshotKey)
++			require.NoError(t, err)
++			require.Equal(t, tc.wantDiffID.String(), info.Parent)
++			_, err = sn.Stat(ctx, tc.notSelected.String())
++			require.ErrorIs(t, err, errdefs.ErrNotFound)
++		})
++	}
++}
++
++type pullPlatformImageStore struct {
++	images.Store
++	records map[string]images.Image
++}
++
++func (s *pullPlatformImageStore) Get(_ context.Context, ref string) (images.Image, error) {
++	record, ok := s.records[ref]
++	if !ok {
++		return images.Image{}, errdefs.ErrNotFound
++	}
++	return record, nil
++}
++
++type pullPlatformDiffService struct {
++	containerd.DiffService
++}
++
++func (*pullPlatformDiffService) Apply(_ context.Context, desc ocispec.Descriptor, _ []mount.Mount, _ ...diff.ApplyOpt) (ocispec.Descriptor, error) {
++	return desc, nil
++}
++
++type pullPlatformIntrospection struct {
++	introspection.Service
++}
++
++func (*pullPlatformIntrospection) Plugins(context.Context, ...string) (*introspectionapi.PluginsResponse, error) {
++	return &introspectionapi.PluginsResponse{Plugins: []*introspectionapi.Plugin{{ID: "native"}}}, nil
++}
+diff --git a/internal/cri/server/images/service.go b/internal/cri/server/images/service.go
+index 0c0919c440..d17cb05408 100644
+--- a/internal/cri/server/images/service.go
++++ b/internal/cri/server/images/service.go
+@@ -61,6 +61,105 @@ func (c *platformImageClient) GetImageWithPlatform(ctx context.Context, ref stri
+ 	return containerd.NewImageWithPlatform(c.Client, i, platform), nil
+ }
+ 
++// ResolveImageForConfig reopens the manifest for an already resolved CRI config
++// ID. It does not change the persisted image target.
++func ResolveImageForConfig(ctx context.Context, client *containerd.Client, image imagestore.Image) (containerd.Image, error) {
++	if len(image.References) == 0 {
++		return nil, fmt.Errorf("invalid image with no reference %q", image.ID)
++	}
++	var lastErr error
++	for _, ref := range image.References {
++		record, err := client.ImageService().Get(ctx, ref)
++		if err == nil {
++			var selected containerd.Image
++			selected, err = imageForConfig(ctx, client, record, image.ID)
++			if err == nil {
++				return selected, nil
++			}
++		}
++		if !errdefs.IsNotFound(err) {
++			return nil, err
++		}
++		lastErr = err
++	}
++	return nil, lastErr
++}
++
++func imageForConfig(ctx context.Context, client *containerd.Client, record images.Image, configID string) (containerd.Image, error) {
++	matcher, err := imagePlatformFromLabels(record.Labels)
++	if err != nil {
++		return nil, fmt.Errorf("get platform for image %q: %w", record.Name, err)
++	}
++	if matcher == nil {
++		matcher = containerd.NewImage(client, record).Platform()
++	}
++	cs := client.ContentStore()
++	var manifest imagespec.Descriptor
++	var complete bool
++	handler := images.HandlerFunc(func(ctx context.Context, desc imagespec.Descriptor) ([]imagespec.Descriptor, error) {
++		if complete {
++			return nil, nil
++		}
++		if images.IsManifestType(desc.MediaType) {
++			config, err := images.Config(ctx, cs, desc, nil)
++			if err != nil {
++				if desc.Digest != record.Target.Digest && errdefs.IsNotFound(err) {
++					return nil, nil
++				}
++				return nil, err
++			}
++			if config.Digest.String() != configID {
++				return nil, nil
++			}
++			if desc.Digest == record.Target.Digest {
++				manifest, complete = desc, true
++				return nil, nil
++			}
++			if desc.Platform == nil {
++				platform, err := images.ConfigPlatform(ctx, cs, config)
++				if err != nil {
++					if errdefs.IsNotFound(err) {
++						return nil, nil
++					}
++					return nil, err
++				}
++				if !matcher.Match(platform) {
++					return nil, nil
++				}
++			}
++			if manifest.Digest == "" {
++				manifest = desc
++			}
++			// Prefer a complete manifest when multiple encodings share the config.
++			_, _, _, missing, err := images.Check(ctx, cs, desc, nil)
++			if err != nil {
++				return nil, err
++			}
++			if len(missing) == 0 {
++				manifest, complete = desc, true
++			}
++			return nil, nil
++		}
++		if !images.IsIndexType(desc.MediaType) {
++			return nil, nil
++		}
++		children, err := images.Children(ctx, cs, desc)
++		if desc.Digest != record.Target.Digest && errdefs.IsNotFound(err) {
++			return nil, nil
++		}
++		return children, err
++	})
++	handler = images.LimitManifests(images.FilterPlatforms(handler, matcher), matcher, 0)
++	if err := images.Walk(ctx, handler, record.Target); err != nil {
++		return nil, err
++	}
++	if manifest.Digest == "" {
++		return nil, fmt.Errorf("image %q has no matching manifest for config %q: %w", record.Name, configID, errdefs.ErrNotFound)
++	}
++	record.Target = manifest
++	return containerd.NewImageWithPlatform(client, record, platforms.All), nil
++}
++
+ type ImagePlatform struct {
+ 	Snapshotter string
+ 	// Platform is nil when no platform is explicitly configured.
+diff --git a/internal/cri/server/podsandbox/controller.go b/internal/cri/server/podsandbox/controller.go
+index 55ed3d69be..5eebabc5a0 100644
+--- a/internal/cri/server/podsandbox/controller.go
++++ b/internal/cri/server/podsandbox/controller.go
+@@ -33,6 +33,7 @@ import (
+ 	"github.com/containerd/containerd/v2/internal/cri/constants"
+ 	"github.com/containerd/containerd/v2/internal/cri/server/events"
+ 	"github.com/containerd/containerd/v2/internal/cri/server/podsandbox/types"
++	imagestore "github.com/containerd/containerd/v2/internal/cri/store/image"
+ 	ctrdutil "github.com/containerd/containerd/v2/internal/cri/util"
+ 	osinterface "github.com/containerd/containerd/v2/pkg/os"
+ 	"github.com/containerd/containerd/v2/pkg/protobuf"
+@@ -87,6 +88,7 @@ func init() {
+ 				client:         client,
+ 				config:         criRuntimePlugin.(interface{ Config() criconfig.Config }).Config(),
+ 				imageConfig:    criImagePlugin.(interface{ Config() criconfig.ImageConfig }).Config(),
++				imageService:   criImagePlugin.(imageService),
+ 				os:             osinterface.RealOS{},
+ 				warningService: warningPlugin.(warning.Service),
+ 				store:          NewStore(),
+@@ -106,11 +108,16 @@ func init() {
+ 	})
+ }
+ 
++type imageService interface {
++	LocalResolve(refOrID string) (imagestore.Image, error)
++}
++
+ type Controller struct {
+ 	// config contains all configurations.
+ 	config criconfig.Config
+ 	// imageConfig contains CRI image configuration.
+-	imageConfig criconfig.ImageConfig
++	imageConfig  criconfig.ImageConfig
++	imageService imageService
+ 	// client is an instance of the containerd client
+ 	client *containerd.Client
+ 	// warningService is used to emit deprecation warnings.
+diff --git a/internal/cri/server/podsandbox/sandbox_run.go b/internal/cri/server/podsandbox/sandbox_run.go
+index 1d9a8ebfa6..e8bb949f72 100644
+--- a/internal/cri/server/podsandbox/sandbox_run.go
++++ b/internal/cri/server/podsandbox/sandbox_run.go
+@@ -37,13 +37,13 @@ import (
+ 	criconfig "github.com/containerd/containerd/v2/internal/cri/config"
+ 	crilabels "github.com/containerd/containerd/v2/internal/cri/labels"
+ 	customopts "github.com/containerd/containerd/v2/internal/cri/opts"
++	criimages "github.com/containerd/containerd/v2/internal/cri/server/images"
+ 	"github.com/containerd/containerd/v2/internal/cri/server/podsandbox/types"
+ 	sandboxstore "github.com/containerd/containerd/v2/internal/cri/store/sandbox"
+ 	ctrdutil "github.com/containerd/containerd/v2/internal/cri/util"
+ 	containerdio "github.com/containerd/containerd/v2/pkg/cio"
+ 	"github.com/containerd/containerd/v2/pkg/deprecation"
+ 	"github.com/containerd/errdefs"
+-	dockerref "github.com/distribution/reference"
+ )
+ 
+ func init() {
+@@ -79,13 +79,13 @@ func (c *Controller) Start(ctx context.Context, id string) (cin sandbox.Controll
+ 	)
+ 
+ 	sandboxImage := c.getSandboxImageName()
+-	normalized, err := dockerref.ParseDockerRef(sandboxImage)
++	image, err := c.imageService.LocalResolve(sandboxImage)
+ 	if err != nil {
+-		return cin, fmt.Errorf("failed to parse image reference %q: %w", sandboxImage, err)
++		return cin, fmt.Errorf("failed to resolve sandbox image %q: %w", sandboxImage, err)
+ 	}
+-	pauseImage, err := c.client.GetImage(ctx, normalized.String())
++	pauseImage, err := criimages.ResolveImageForConfig(ctx, c.client, image)
+ 	if err != nil {
+-		return cin, fmt.Errorf("failed to get sandbox image %q: %w", normalized.String(), err)
++		return cin, fmt.Errorf("failed to select sandbox image %q: %w", sandboxImage, err)
+ 	}
+ 
+ 	// Get the image spec from containerd image
+diff --git a/internal/cri/server/podsandbox/sandbox_run_test.go b/internal/cri/server/podsandbox/sandbox_run_test.go
+index 99b19036a5..b9d6b2a0e0 100644
+--- a/internal/cri/server/podsandbox/sandbox_run_test.go
++++ b/internal/cri/server/podsandbox/sandbox_run_test.go
+@@ -17,6 +17,8 @@
+ package podsandbox
+ 
+ import (
++	"context"
++	"errors"
+ 	goruntime "runtime"
+ 	"testing"
+ 
+@@ -24,8 +26,13 @@ import (
+ 	imagespec "github.com/opencontainers/image-spec/specs-go/v1"
+ 	runtimespec "github.com/opencontainers/runtime-spec/specs-go"
+ 	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
+ 	runtime "k8s.io/cri-api/pkg/apis/runtime/v1"
+ 
++	containerd "github.com/containerd/containerd/v2/client"
++	"github.com/containerd/containerd/v2/core/images"
++	"github.com/containerd/containerd/v2/internal/cri/server/podsandbox/types"
++	imagestore "github.com/containerd/containerd/v2/internal/cri/store/image"
+ 	sandboxstore "github.com/containerd/containerd/v2/internal/cri/store/sandbox"
+ 	"github.com/containerd/containerd/v2/pkg/testutil"
+ )
+@@ -35,6 +42,44 @@ func TestEmpty(t *testing.T) {
+ 	testutil.RequiresRoot(t)
+ }
+ 
++func TestStartUsesResolvedSandboxImageReferences(t *testing.T) {
++	const pinnedRef = "example.com/pause:test"
++	const resolvedRef = "example.com/pause:resolved"
++	controller := newControllerService()
++	controller.imageConfig.PinnedImages = map[string]string{"sandbox": pinnedRef}
++	controller.imageService = sandboxImageResolver(func(ref string) (imagestore.Image, error) {
++		require.Equal(t, pinnedRef, ref)
++		return imagestore.Image{ID: "resolved-config", References: []string{resolvedRef}}, nil
++	})
++	stop := errors.New("stop after reopening the resolved reference")
++	client, err := containerd.New("", containerd.WithServices(containerd.WithImageStore(
++		&sandboxImageStore{get: func(name string) (images.Image, error) {
++			require.Equal(t, resolvedRef, name)
++			return images.Image{}, stop
++		}},
++	)))
++	require.NoError(t, err)
++	controller.client = client
++	sb := types.NewPodSandbox("test-sandbox", sandboxstore.Status{})
++	require.NoError(t, controller.store.Save(sb))
++
++	_, err = controller.Start(t.Context(), sb.ID)
++	require.ErrorIs(t, err, stop)
++}
++
++type sandboxImageResolver func(string) (imagestore.Image, error)
++
++func (f sandboxImageResolver) LocalResolve(ref string) (imagestore.Image, error) { return f(ref) }
++
++type sandboxImageStore struct {
++	images.Store
++	get func(string) (images.Image, error)
++}
++
++func (s *sandboxImageStore) Get(_ context.Context, name string) (images.Image, error) {
++	return s.get(name)
++}
++
+ func TestSandboxContainerSpec(t *testing.T) {
+ 	switch goruntime.GOOS {
+ 	case "darwin":

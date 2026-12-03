@@ -374,17 +374,42 @@ test_containerd_profile_selection() (
     prepare_case containerd-profile
 
     local selector="${SCRIPT_DIR}/build_library/rpm/additional_files/containerd2/containerd-acl-select-profile"
-    local erofs="${SCRIPT_DIR}/build_library/rpm/additional_files/containerd2/containerd-acl-erofs.toml"
+    local mangler="${SCRIPT_DIR}/build_library/rpm/sysext_mangle_containerd-flatcar.sh"
+    local package="${SCRIPT_DIR}/acl/SPECS/containerd2"
+    local erofs="${CASE_DIR}/acl-erofs.toml"
     local base="${CASE_DIR}/base \"quoted\" config.toml"
     local original="${CASE_DIR}/original.toml"
     local final="${CASE_DIR}/run/acl-config.toml"
     local scenario local_pull fallback extra unpack_differ overlay_differ
-    local host_arch foreign_arch unpack_arch check_platform
+    local host_arch foreign_arch unpack_arch check_platform arch rootfs
     case "$(uname -m)" in
         x86_64) host_arch=amd64; foreign_arch=arm64 ;;
         aarch64) host_arch=arm64; foreign_arch=amd64 ;;
         *) echo "Unsupported test architecture" >&2; return 1 ;;
     esac
+
+    for arch in "${host_arch}" "${foreign_arch}"; do
+        rootfs="${CASE_DIR}/${arch}"
+        install -D -m 0644 "${package}/containerd.service" "${rootfs}/usr/lib/systemd/system/containerd.service"
+        install -D -m 0644 "${package}/containerd.toml" "${rootfs}/etc/containerd/config.toml"
+        BOARD="${arch}-usr" bash "${mangler}" "${rootfs}"
+        python3 - "${rootfs}/usr/share/containerd" "${arch}" <<'PY'
+import sys, tomllib
+from pathlib import Path
+config_dir, arch = Path(sys.argv[1]), sys.argv[2]
+plugins = tomllib.loads((config_dir / "acl-erofs.toml").read_text())["plugins"]
+assert plugins["io.containerd.differ.v1.erofs"]["signed_dmverity_erofs"] is True
+assert plugins["io.containerd.snapshotter.v1.erofs"]["dmverity_mode"] == "auto"
+assert plugins["io.containerd.service.v1.diff-service"]["default"] == ["erofs", "walking"]
+cri = plugins["io.containerd.cri.v1.images"]
+assert cri["snapshotter"] == "erofs"
+assert cri["runtime_platforms"]["runc"] == {
+    "platform": f"linux(+erofs-signed)/{arch}", "snapshotter": "erofs",
+}
+for name in ("config.toml", "config-cgroupfs.toml"):
+    assert "erofs-signed" not in (config_dir / name).read_text()
+PY
+    done
 
     mkdir -p "${CASE_DIR}/bin"
     printf '0\n' > "${IPE_DIR}/enforce"
@@ -397,8 +422,9 @@ test_containerd_profile_selection() (
 set -euo pipefail
 
 if [[ "$#" == 2 && "$1" == config && "$2" == default ]]; then
-    printf '[plugins."io.containerd.snapshotter.v1.erofs"]\nenable_dmverity_referrers = false\n'
-    printf '[plugins."io.containerd.cri.v1.images"]\nmax_concurrent_downloads = 7\n'
+    if [[ "${TEST_SIGNED_SUPPORT:-true}" == true ]]; then
+        printf '[plugins."io.containerd.differ.v1.erofs"]\nsigned_dmverity_erofs = false\n'
+    fi
     exit 0
 fi
 
@@ -409,15 +435,7 @@ grep -Fq "${ACL_CONTAINERD_EROFS_CONFIG}" "$2" || {
 }
 
 cat <<TOML
-[plugins."io.containerd.snapshotter.v1.erofs"]
-enable_dmverity_referrers = true
-dmverity_mode = "${TEST_DMVERITY_MODE}"
-[plugins."io.containerd.cri.v1.images"]
-snapshotter = "erofs"
-max_concurrent_downloads = ${TEST_CRI_DOWNLOADS}
-use_local_image_pull = ${TEST_LOCAL_PULL}
-[plugins."io.containerd.service.v1.diff-service"]
-default = ["erofs", "walking"]
+$(sed "/^\[plugins\.\"io\.containerd\.cri\.v1\.images\"\]$/a\\  use_local_image_pull = ${TEST_LOCAL_PULL}" "${ACL_CONTAINERD_EROFS_CONFIG}")
 ${TEST_UNPACK_CONFIG}
 TOML
 EOF
@@ -430,15 +448,14 @@ EOF
     export ACL_CONTAINERD_EROFS_CONFIG="${erofs}"
 
     printf 'version = 2\nroot = "/var/lib/containerd-provider"\n' > "${CASE_DIR}/relative.toml"
-    for scenario in compatible transfer-concurrency cri-concurrency local-pull dmverity-off \
+    for scenario in compatible transfer-concurrency cri-concurrency local-pull dmverity-off wrong-platform \
         unpack-compatible unpack-overlayfs unpack-wrong-arch unpack-platform-unchecked \
         unpack-mixed-arch unpack-split-entries; do
         local_pull=false
         fallback=false
         extra=""
-        export TEST_CRI_DOWNLOADS=7
-        export TEST_DMVERITY_MODE=auto
         export TEST_UNPACK_CONFIG=""
+        cp "${CASE_DIR}/${host_arch}/usr/share/containerd/acl-erofs.toml" "${erofs}"
 
         case "${scenario}" in
             transfer-concurrency)
@@ -446,16 +463,16 @@ EOF
                 ;;
             cri-concurrency)
                 extra='max_concurrent_downloads = 4'
-                TEST_CRI_DOWNLOADS=4
-                fallback=true
                 ;;
             local-pull)
                 local_pull=true
-                fallback=true
                 ;;
             dmverity-off)
-                TEST_DMVERITY_MODE=off
-                extra=$'[plugins."io.containerd.snapshotter.v1.erofs"]\ndmverity_mode = "off"'
+                sed -i 's/dmverity_mode = "auto"/dmverity_mode = "off"/' "${erofs}"
+                fallback=true
+                ;;
+            wrong-platform)
+                cp "${CASE_DIR}/${foreign_arch}/usr/share/containerd/acl-erofs.toml" "${erofs}"
                 fallback=true
                 ;;
             unpack-*)
@@ -528,9 +545,22 @@ PY
 
         if [[ -n "${CONTAINERD_BIN:-}" ]]; then
             containerd --config "${final}" config dump |
-                python3 -c 'import sys, tomllib; assert tomllib.loads(sys.stdin.read())["root"] == "/var/lib/containerd-provider"'
+                python3 -c '
+import sys, tomllib
+config = tomllib.loads(sys.stdin.read())
+assert config["root"] == "/var/lib/containerd-provider"
+plugins = config["plugins"]
+assert plugins["io.containerd.differ.v1.erofs"]["signed_dmverity_erofs"] == (sys.argv[1] == "false")
+' "${fallback}"
         fi
     done
+
+    if [[ -z "${CONTAINERD_BIN:-}" ]]; then
+        cp "${CASE_DIR}/${host_arch}/usr/share/containerd/acl-erofs.toml" "${erofs}"
+        TEST_SIGNED_SUPPORT=false bash "${selector}" "${base}" > "${CASE_DIR}/unsupported.log" 2>&1
+        grep -Fq 'containerd does not support signed_dmverity_erofs' "${CASE_DIR}/unsupported.log"
+        grep -Fq 'Selected base containerd runtime profile' "${CASE_DIR}/unsupported.log"
+    fi
 
     cp "${final}" "${CASE_DIR}/selected.toml"
     printf '1\n' > "${IPE_DIR}/enforce"

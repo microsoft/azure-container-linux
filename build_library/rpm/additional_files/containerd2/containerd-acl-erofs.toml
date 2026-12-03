@@ -2,7 +2,7 @@
 version = 4
 
 [plugins."io.containerd.snapshotter.v1.erofs"]
-  enable_dmverity_referrers = true
+  dmverity_mode = "auto"
   # Supply the container-file label missing from unlabeled EROFS contents so
   # existing SELinux policy can transition container processes to spc_t.
   # This mount-wide context overrides individual file labels.
@@ -14,6 +14,13 @@ version = 4
 
 [plugins."io.containerd.cri.v1.images"]
   snapshotter = "erofs"
+
+[plugins."io.containerd.cri.v1.images".runtime_platforms.runc]
+  platform = "linux(+erofs-signed)/@PLATFORM_ARCH@"
+  snapshotter = "erofs"
+
+[plugins."io.containerd.differ.v1.erofs"]
+  signed_dmverity_erofs = true
 
 [plugins."io.containerd.service.v1.diff-service"]
   default = ["erofs", "walking"]

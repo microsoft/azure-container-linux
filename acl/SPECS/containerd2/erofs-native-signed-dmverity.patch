@@ -1,0 +1,2085 @@
+Native signed dm-verity EROFS (no referrer discovery).
+
+Source: https://github.com/dallasd1/containerd/tree/30ceb4e356c26fbdab480b73ecfb6d775f99a0dd
+
+Delta: f786f4916f458816c7c39b8671688a3e92f714a7..30ceb4e356c26fbdab480b73ecfb6d775f99a0dd
+
+The binary test fixture is supplied separately as Source3 for GNU patch.
+
+diff --git a/docs/snapshotters/dmverity-signed.md b/docs/snapshotters/dmverity-signed.md
+new file mode 100644
+index 0000000000..f78c2e77df
+--- /dev/null
++++ b/docs/snapshotters/dmverity-signed.md
+@@ -0,0 +1,118 @@
++# Signed dm-verity EROFS
++
++Signed EROFS layers use the `application/vnd.erofs.layer.v1+dmverity` media
++type. To prefer a signed child of a mixed OCI index, configure the `erofs`
++snapshotter and a runtime platform such as `linux(+erofs-signed)/amd64`.
++The signed child advertises `erofs-signed` in `os.features`. If the index only
++has an ordinary `linux/amd64` child, containerd still selects that child.
++
++The format contains an uncompressed EROFS image padded to 4 KiB, a SHA-256
++dm-verity superblock and hash tree, a detached DER PKCS#7 signature of the 64
++lowercase ASCII hex characters of the root hash (no newline), and a 68-byte
++`EROFSVS1` footer. Before mounting, containerd checks that dm-verity covers
++the whole padded filesystem and reads its EROFS superblock through the
++verified mapper.
++
++## Layer byte layout
++
++```text
++0                  D                          H           S             F           EOF
++| EROFS + padding  | dm-verity superblock blk | hash tree | PKCS#7 DER  | footer    |
++```
++
++Offsets are relative to the start of the blob. `D` is `HashOffset`, the end of
++the padded EROFS data and the start of the dm-verity superblock. `B` is the
++dm-verity hash block size; the hash tree starts at `H = D+B`. `S` is
++`SignatureOffset`, and `F` is the footer offset.
++The `.signed` marker is a separate local file, not part of this blob.
++
++The 68-byte footer starts at `F`. Integer fields are little-endian:
++
++| Bytes within footer | Field |
++|---|---|
++| `[0, 8)` | `EROFSVS1` magic |
++| `[8, 12)` | Version (`1`) |
++| `[12, 20)` | `HashOffset` |
++| `[20, 28)` | `SignatureOffset` |
++| `[28, 36)` | Signature length |
++| `[36, 68)` | SHA-256 root hash (32 raw bytes; signed as lowercase ASCII hex) |
++
++## Local configuration
++
++```toml
++[plugins."io.containerd.differ.v1.erofs"]
++  signed_dmverity_erofs = true  # default: false (new signed-layer ingestion)
++  enable_dmverity = false      # local unsigned formatting is independent
++
++[plugins."io.containerd.snapshotter.v1.erofs"]
++  dmverity_mode = "auto"
++```
++
++Use the EROFS snapshotter and leave the EROFS mount handler and mount manager
++enabled. If using the generic diff service, order `erofs` before `walking` in
++`[plugins."io.containerd.service.v1.diff-service"]`. To prefer the signed child
++of a mixed index, use the existing CRI runtime-platform setting in the active
++containerd config. On ACL, put it in the EROFS profile imported at boot, not
++in the generated config. For an amd64 node using the `runc` handler:
++
++```toml
++[plugins."io.containerd.cri.v1.images".runtime_platforms.runc]
++  platform = "linux(+erofs-signed)/amd64"
++  snapshotter = "erofs"
++```
++
++Use the configured handler name and node architecture. This preference requires
++CRI runtime-platform selection support.
++
++| Layer | `dmverity_mode = "off"` | `dmverity_mode = "auto"` | `dmverity_mode = "on"` |
++|---|---|---|---|
++| Upstream unsigned native EROFS or tar-derived EROFS | Normal unsigned path | Use `.dmverity` sidecar if present | `.dmverity` sidecar is required |
++| Signed native v1 (ingestion opted in) | Reject at snapshot commit/mount | Signature-required mapping on activation | Same signature-required mapping |
++
++Pull and commit check the descriptor and layer layout, not signature encoding
++or signer trust. The kernel checks the signature at mapper activation. This
++needs a Linux EROFS driver, loop and device-mapper support (including
++`CONFIG_DM_VERITY_VERIFY_ROOTHASH_SIG`), device nodes, a usable thread keyring,
++and a signer trusted by the kernel's configured dm-verity verification keyring.
++The handler uses one fresh read-only mapper per backing mount with
++`root_hash_sig_key_desc`; it checks the mapper identity and reads the superblock
++through that mapper before mounting. Missing kernel support and block
++verification failures stop the mount. Signature rejections also stop the
++mount unless the ACL audit fallback applies. This feature does not install
++an IPE policy or enroll keys.
++
++The strict path leaves named activation reuse unchanged. Each new activation
++uses a fresh mapper, but retrying a task with the same ID can reuse an existing
++activation without comparing mount specs or rechecking the signature. Remove
++the prior task and deactivate its mounts before replacing it under the same ID.
++Drain signed workloads before rolling back to a daemon without this support.
++Ordinary EROFS layers and the overlayfs snapshotter are unchanged.
++
++The differ keeps a local `.signed` marker so a missing or damaged footer in an
++ingested snapshot is rejected. Without the marker, containerd looks for both
++the footer and the dm-verity superblock so footer magic alone does not classify
++an ordinary layer as signed. Signed layers use individual mounts: the
++userspace EROFS fsview and merged fsmeta cannot expose their raw bytes. This is
++not a signature-enforcing image-selection or admission policy; unsigned OCI
++images remain supported.
++
++## Mapper lifetime and crash recovery
++
++If containerd crashes after creating a mapper but before mounting it, the
++mapper can survive a daemon restart. Name-based cleanup cannot identify it
++because there is no mount to look up.
++
++Ordinary EROFS dm-verity mounts can share a mapper named by snapshot ID.
++Containerd instead creates a private mapper for each new signed-layer
++activation so the kernel checks the signature rather than reusing a mapper
++that only has the same root hash. In particular, a strict activation must
++not reuse the integrity-only mapper created by an IPE audit fallback.
++
++Before creating either mapper for a signed layer, containerd records its UUID
++in `.signed-verity-uuid` in the mount target directory. The next activation
++uses a fresh mapper name, but cleanup can still remove the orphan by its
++recorded UUID. Ordinary dm-verity keeps its existing name-based cleanup.
++
++The mount manager deletes `.signed-verity-uuid` with the activation directory
++if teardown succeeds. If unmounting or mapper removal fails, it keeps
++the record so garbage collection can retry.
+diff --git a/docs/snapshotters/erofs.md b/docs/snapshotters/erofs.md
+index c49e381fed..d96aa922f2 100644
+--- a/docs/snapshotters/erofs.md
++++ b/docs/snapshotters/erofs.md
+@@ -280,6 +280,13 @@ automatically reads all parameters from the superblock, ensuring that any corrup
+ or tampering will be detected at read time. The dm-verity device is then mounted as
+ the backing layer in the OverlayFS stack
+ 
++### Signed dm-verity layers
++
++Signed dm-verity layers carry their dm-verity metadata and signature in the
++layer blob instead of using the locally generated `.dmverity` sidecar. See
++[Signed dm-verity layers](./dmverity-signed.md) for the format, configuration, and
++kernel signature-verification requirements.
++
+ ## How It Works
+ 
+ For each layer, the EROFS snapshotter prepares a directory containing the
+diff --git a/internal/dmverity/signed_linux.go b/internal/dmverity/signed_linux.go
+new file mode 100644
+index 0000000000..2a20901852
+--- /dev/null
++++ b/internal/dmverity/signed_linux.go
+@@ -0,0 +1,191 @@
++// Copyright The containerd Authors.
++// SPDX-License-Identifier: Apache-2.0
++
++package dmverity
++
++import (
++	"errors"
++	"fmt"
++	"runtime"
++	"strings"
++
++	"github.com/containerd/containerd/v2/core/mount"
++	"github.com/containerd/go-dmverity/pkg/dm"
++	"github.com/containerd/go-dmverity/pkg/keyring"
++	"github.com/containerd/go-dmverity/pkg/utils"
++	"golang.org/x/sys/unix"
++)
++
++// OpenSigned activates a read-only mapper with mandatory kernel verification
++// of the detached signature.
++func OpenSigned(source, name, id, rootHash string, opts DmverityOptions, signature []byte) (uint64, error) {
++	if len(signature) == 0 {
++		return 0, errors.New("signed dm-verity requires a signature")
++	}
++	if name == "" || strings.ContainsAny(name, " \t\r\n\v\f\x00") {
++		return 0, errors.New("invalid signed dm-verity mapper name")
++	}
++	// A thread whose signature key could not be unlinked must not be reused.
++	type result struct {
++		dev uint64
++		err error
++	}
++	ch := make(chan result, 1)
++	go func() {
++		runtime.LockOSThread()
++		keyID, err := keyring.AddKeyToThreadKeyring("user", name, signature)
++		if err != nil {
++			runtime.UnlockOSThread()
++			ch <- result{err: fmt.Errorf("load dm-verity signature: %w", err)}
++			return
++		}
++		// Avoid verity.Open: on failed creation it can remove a mapper it does not own.
++		dev, err := openNativeMapper(source, name, id, name, rootHash, opts)
++		if unlinkErr := keyring.UnlinkKeyFromThreadKeyring(keyID); unlinkErr != nil {
++			if err == nil {
++				err = CloseSignedMapper(id)
++			}
++			ch <- result{err: errors.Join(err, fmt.Errorf("unlink dm-verity signature: %w", unlinkErr))}
++			return
++		}
++		runtime.UnlockOSThread()
++		ch <- result{dev: dev, err: err}
++	}()
++	r := <-ch
++	return r.dev, r.err
++}
++
++// OpenIntegrity activates the same read-only verity mapping without signer
++// verification. This is only for the IPE audit fallback.
++func OpenIntegrity(source, name, id, rootHash string, opts DmverityOptions) (uint64, error) {
++	return openNativeMapper(source, name, id, "", rootHash, opts)
++}
++
++// signatureRejection preserves the kernel error; only an unjoined rejection permits an audit retry.
++type signatureRejection struct{ error }
++
++func (e signatureRejection) Unwrap() error { return e.error }
++
++// IsSignatureRejection reports a signature rejection without a secondary error.
++func IsSignatureRejection(err error) bool {
++	_, ok := err.(signatureRejection)
++	return ok
++}
++
++// openNativeMapper activates dm-verity over one read-only loop device shared
++// by the filesystem data and hash tree.
++func openNativeMapper(source, name, id, signatureKey, rootHash string, opts DmverityOptions) (_ uint64, retErr error) {
++	if id == "" {
++		return 0, errors.New("native dm-verity requires a mapper UUID")
++	}
++	loop, err := mount.SetupLoop(source, mount.LoopParams{Readonly: true, Autoclear: true})
++	if err != nil {
++		return 0, fmt.Errorf("set up signed dm-verity loop: %w", err)
++	}
++	defer func() {
++		if err := loop.Close(); err != nil && retErr != nil {
++			retErr = errors.Join(retErr, fmt.Errorf("close signed dm-verity loop: %w", err))
++		}
++	}()
++
++	target, err := signedTarget(loop.Name(), signatureKey, rootHash, opts)
++	if err != nil {
++		return 0, err
++	}
++	control, err := dm.Open()
++	if err != nil {
++		return 0, err
++	}
++	defer control.Close()
++	return activateSignedMapper(control, name, id, target, signatureKey != "")
++}
++
++// signedTarget builds the verity table from explicit geometry and the key
++// descriptor the kernel uses to find the signature.
++func signedTarget(loop, key, rootHash string, opts DmverityOptions) (dm.Target, error) {
++	if !opts.NoSuperblock || opts.UUID != "" {
++		return dm.Target{}, errors.New("signed dm-verity requires explicit parameters without a superblock UUID")
++	}
++	if !utils.IsBlockSizeValid(opts.DataBlockSize) || !utils.IsBlockSizeValid(opts.HashBlockSize) ||
++		opts.DataBlocks == 0 || opts.DataBlocks > opts.HashOffset/uint64(opts.DataBlockSize) {
++		return dm.Target{}, errors.New("invalid signed dm-verity geometry")
++	}
++	p, err := convertToVerityParams(&opts)
++	if err != nil {
++		return dm.Target{}, err
++	}
++	if p.HashType != 1 || p.HashName != "sha256" {
++		return dm.Target{}, errors.New("signed dm-verity requires version 1 and SHA-256")
++	}
++	root, err := utils.ParseRootHash(rootHash)
++	if err != nil {
++		return dm.Target{}, err
++	}
++	if err := utils.ValidateRootHashSize(root, p.HashName); err != nil {
++		return dm.Target{}, err
++	}
++	params, err := dm.BuildTargetParams(dm.OpenArgs{
++		Version:            p.HashType,
++		DataDevice:         loop,
++		HashDevice:         loop,
++		DataBlockSize:      p.DataBlockSize,
++		HashBlockSize:      p.HashBlockSize,
++		DataBlocks:         p.DataBlocks,
++		HashName:           p.HashName,
++		RootDigest:         root,
++		Salt:               p.Salt,
++		HashStartBytes:     p.HashAreaOffset,
++		RootHashSigKeyDesc: key,
++	})
++	return dm.Target{Length: p.DataBlocks * uint64(p.DataBlockSize) / 512, Type: "verity", Params: params}, err
++}
++
++// activateSignedMapper loads and resumes a fresh mapper, rolling back on
++// failure only if this call created the mapper.
++func activateSignedMapper(control *dm.Control, name, id string, target dm.Target, signed bool) (_ uint64, retErr error) {
++	dev, err := control.CreateDeviceWithUUID(name, id)
++	if err != nil {
++		// A failed create does not give us ownership of an existing device.
++		return 0, err
++	}
++	defer func() {
++		if retErr != nil {
++			if err := removeSignedMapper(control, id); err != nil {
++				retErr = errors.Join(retErr, fmt.Errorf("remove native verity mapper: %w", err))
++			}
++		}
++	}()
++	if err := control.LoadTable(name, []dm.Target{target}); err != nil {
++		return 0, tableLoadError(err, signed)
++	}
++	if err := control.SuspendDevice(name, false); err != nil {
++		return 0, fmt.Errorf("resume native verity table: %w", err)
++	}
++	return dev, nil
++}
++
++func tableLoadError(err error, signed bool) error {
++	wrapped := fmt.Errorf("load native verity table: %w", err)
++	if signed && (errors.Is(err, unix.ENOKEY) || errors.Is(err, unix.EKEYREJECTED) || errors.Is(err, unix.EBADMSG)) {
++		return signatureRejection{wrapped}
++	}
++	return wrapped
++}
++
++// CloseSignedMapper removes the mapper by UUID, even if no device node appeared.
++func CloseSignedMapper(id string) error {
++	control, err := dm.Open()
++	if err != nil {
++		return err
++	}
++	defer control.Close()
++	return removeSignedMapper(control, id)
++}
++
++// removeSignedMapper treats an already-absent mapper as successfully removed.
++func removeSignedMapper(control *dm.Control, id string) error {
++	if err := control.RemoveDeviceByUUID(id); !errors.Is(err, unix.ENXIO) {
++		return err
++	}
++	return nil
++}
+diff --git a/internal/dmverity/signed_linux_test.go b/internal/dmverity/signed_linux_test.go
+new file mode 100644
+index 0000000000..02c9922133
+--- /dev/null
++++ b/internal/dmverity/signed_linux_test.go
+@@ -0,0 +1,89 @@
++// Copyright The containerd Authors.
++// SPDX-License-Identifier: Apache-2.0
++
++package dmverity
++
++import (
++	"errors"
++	"strings"
++	"testing"
++
++	"github.com/containerd/go-dmverity/pkg/dm"
++	"github.com/stretchr/testify/require"
++	"golang.org/x/sys/unix"
++)
++
++func TestSignedTarget(t *testing.T) {
++	opts := DmverityOptions{
++		NoSuperblock:  true,
++		DataBlocks:    1,
++		HashOffset:    8192,
++		DataBlockSize: 4096,
++		HashBlockSize: 4096,
++		Salt:          "1234",
++	}
++	rootHash := strings.Repeat("ab", 32)
++	target, err := signedTarget("/dev/loop9", "test-sig", rootHash, opts)
++	require.NoError(t, err)
++	require.Equal(t, dm.Target{
++		Length: 8,
++		Type:   "verity",
++		Params: "1 /dev/loop9 /dev/loop9 4096 4096 1 2 sha256 " + rootHash + " 1234 2 root_hash_sig_key_desc test-sig",
++	}, target)
++}
++
++func TestSignedTargetExplicitOptions(t *testing.T) {
++	opts := DmverityOptions{
++		NoSuperblock:  true,
++		DataBlocks:    16,
++		HashOffset:    12288,
++		DataBlockSize: 512,
++		HashBlockSize: 4096,
++	}
++	rootHash := strings.Repeat("ab", 32)
++	target, err := signedTarget("/dev/loop9", "test-sig", rootHash, opts)
++	require.NoError(t, err)
++	require.Equal(t, dm.Target{
++		Length: 16,
++		Type:   "verity",
++		Params: "1 /dev/loop9 /dev/loop9 512 4096 16 3 sha256 " + rootHash + " - 2 root_hash_sig_key_desc test-sig",
++	}, target)
++
++	for name, mutate := range map[string]func(*DmverityOptions){
++		"implicit geometry": func(o *DmverityOptions) { o.NoSuperblock = false },
++		"missing blocks":    func(o *DmverityOptions) { o.DataBlocks = 0 },
++		"overflowing size":  func(o *DmverityOptions) { o.DataBlocks = 1<<55 + 1 },
++		"invalid salt":      func(o *DmverityOptions) { o.Salt = "not-hex" },
++		"unsupported hash":  func(o *DmverityOptions) { o.HashAlgorithm = "sha512" },
++	} {
++		t.Run(name, func(t *testing.T) {
++			invalid := opts
++			mutate(&invalid)
++			_, err := signedTarget("/dev/loop9", "test-sig", rootHash, invalid)
++			require.Error(t, err)
++		})
++	}
++}
++
++func TestOpenSignedRequiresSignatureAndName(t *testing.T) {
++	_, err := OpenSigned("", "test-sig", "", "", DmverityOptions{}, nil)
++	require.ErrorContains(t, err, "requires a signature")
++	_, err = OpenSigned("", "", "", "", DmverityOptions{}, []byte{1})
++	require.ErrorContains(t, err, "invalid signed dm-verity mapper name")
++	_, err = OpenIntegrity("", "test-sig", "", "", DmverityOptions{})
++	require.ErrorContains(t, err, "requires a mapper UUID")
++}
++
++func TestSignedTableLoadRejection(t *testing.T) {
++	for _, errno := range []error{unix.ENOKEY, unix.EKEYREJECTED, unix.EBADMSG} {
++		err := tableLoadError(errno, true)
++		require.True(t, IsSignatureRejection(err))
++		require.ErrorIs(t, err, errno)
++		require.False(t, IsSignatureRejection(tableLoadError(errno, false)))
++		require.False(t, IsSignatureRejection(errors.Join(err, unix.EBUSY)))
++		require.False(t, IsSignatureRejection(errors.Join(err, unix.EPERM)))
++	}
++	for _, errno := range []error{unix.EINVAL, unix.EIO, unix.ENOMEM} {
++		require.False(t, IsSignatureRejection(tableLoadError(errno, true)))
++	}
++}
+diff --git a/internal/erofssigned/envelope.go b/internal/erofssigned/envelope.go
+new file mode 100644
+index 0000000000..ec1562eb92
+--- /dev/null
++++ b/internal/erofssigned/envelope.go
+@@ -0,0 +1,212 @@
++// Copyright The containerd Authors.
++// SPDX-License-Identifier: Apache-2.0
++
++// Package erofssigned parses signed native EROFS layer layouts.
++// The kernel parses and verifies the signature at mapper activation.
++package erofssigned
++
++import (
++	"bytes"
++	"encoding/binary"
++	"encoding/hex"
++	"errors"
++	"fmt"
++	"io"
++	"os"
++)
++
++const (
++	// LayerMediaType selects opt-in ingestion of signed EROFS blobs.
++	LayerMediaType = "application/vnd.erofs.layer.v1+dmverity"
++
++	MountOption = "X-containerd.erofs.signed"
++	Magic       = "EROFSVS1"
++	Marker      = ".signed"
++	FooterSize  = 68
++
++	footerVersion    = 1
++	maxSignatureSize = 1 << 20
++	dataAlignment    = 4096
++	superOffset      = 1024
++	verityMagic      = "verity\x00\x00"
++)
++
++type Metadata struct {
++	Version         int
++	RootHash        string
++	HashOffset      int64
++	SignatureOffset int64
++	SignatureSize   int64
++}
++
++type Envelope struct {
++	Metadata
++	Signature     []byte
++	DataBlockSize uint32
++	HashBlockSize uint32
++	Salt          []byte
++	superblock    [128]byte
++}
++
++// ReadLayout validates the layer framing and geometry without parsing the
++// signature or reading the full layer.
++//
++// Layer layout:
++//
++//	| 0: padded EROFS | H: verity superblock + tree | S: PKCS#7 | F: footer | EOF
++//
++// H is HashOffset, S is SignatureOffset, and F is EOF - FooterSize.
++func ReadLayout(r io.ReaderAt, size int64) (*Envelope, error) {
++	return readLayout(r, size, true)
++}
++
++func readLayout(r io.ReaderAt, size int64, required bool) (*Envelope, error) {
++	var footer [FooterSize]byte
++	if size < FooterSize {
++		if !required {
++			return nil, nil
++		}
++		return nil, errors.New("signed EROFS: missing footer")
++	}
++	footerStart := size - FooterSize
++	if _, err := r.ReadAt(footer[:], footerStart); err != nil {
++		return nil, err
++	}
++	// Integer fields are little-endian; slice indices are relative to the footer.
++	u32 := binary.LittleEndian.Uint32
++	u64 := binary.LittleEndian.Uint64
++	hashOffset := int64(u64(footer[12:20]))
++	if !required {
++		// An ordinary EROFS file can coincidentally contain the footer magic.
++		// For unmarked blobs, also require a verity superblock at the named offset.
++		if string(footer[:8]) != Magic || hashOffset < dataAlignment ||
++			hashOffset%dataAlignment != 0 || hashOffset > footerStart-512 {
++			return nil, nil
++		}
++		var magic [len(verityMagic)]byte
++		if _, err := r.ReadAt(magic[:], hashOffset); err != nil {
++			return nil, err
++		}
++		if string(magic[:]) != verityMagic {
++			return nil, nil
++		}
++	}
++	if string(footer[:8]) != Magic || u32(footer[8:12]) != footerVersion {
++		return nil, errors.New("signed EROFS: invalid footer")
++	}
++	e := Envelope{Metadata: Metadata{
++		Version:         footerVersion,
++		RootHash:        hex.EncodeToString(footer[36:68]),
++		HashOffset:      hashOffset,
++		SignatureOffset: int64(u64(footer[20:28])),
++		SignatureSize:   int64(u64(footer[28:36])),
++	}}
++	if e.HashOffset < dataAlignment || e.HashOffset%dataAlignment != 0 ||
++		e.SignatureOffset <= e.HashOffset || e.SignatureOffset > footerStart ||
++		e.SignatureSize < 1 || e.SignatureSize > maxSignatureSize ||
++		e.SignatureSize != footerStart-e.SignatureOffset {
++		return nil, errors.New("signed EROFS: invalid envelope geometry")
++	}
++	if err := validateGeometry(r, &e); err != nil {
++		return nil, err
++	}
++	e.Signature = make([]byte, int(e.SignatureSize))
++	if _, err := r.ReadAt(e.Signature, e.SignatureOffset); err != nil {
++		return nil, err
++	}
++	return &e, nil
++}
++
++// VerifySuperblock confirms the parsed geometry through dm-verity before
++// mounting. Only a signature-bearing mapper authenticates the root hash.
++func (e *Envelope) VerifySuperblock(verified io.ReaderAt) error {
++	var sb [128]byte
++	if _, err := verified.ReadAt(sb[:], superOffset); err != nil {
++		return fmt.Errorf("signed EROFS: read verified superblock: %w", err)
++	}
++	if sb != e.superblock {
++		return errors.New("signed EROFS: verified superblock differs from parsed superblock")
++	}
++	return nil
++}
++
++// validateGeometry checks that dm-verity covers the entire single-device EROFS
++// image and that the hash region ends where the signature begins. The kernel
++// verifies blocks using the dm-verity table, not the layer footer. The block
++// sizes and salt read here are used to build that table.
++func validateGeometry(r io.ReaderAt, e *Envelope) error {
++	var sb [512]byte
++	if _, err := r.ReadAt(sb[:], e.HashOffset); err != nil {
++		return err
++	}
++	u32 := binary.LittleEndian.Uint32
++	u64 := binary.LittleEndian.Uint64
++	dataBlock, hashBlock, blocks := uint64(u32(sb[64:68])), uint64(u32(sb[68:72])), u64(sb[72:80])
++	saltSize := binary.LittleEndian.Uint16(sb[80:82])
++	validBlock := func(n uint64) bool { return n == 512 || n == 4096 }
++	if string(sb[:8]) != verityMagic || u32(sb[8:12]) != 1 || u32(sb[12:16]) != 1 ||
++		string(bytes.TrimRight(sb[32:64], "\x00")) != "sha256" ||
++		!validBlock(dataBlock) || !validBlock(hashBlock) ||
++		blocks != uint64(e.HashOffset)/dataBlock ||
++		saltSize > 256 {
++		return errors.New("signed EROFS: unsupported verity geometry")
++	}
++	// With the allowed block sizes and int64-bounded data region this sum
++	// cannot overflow. The tree contains successive ceil(N / hashesPerBlock) levels.
++	treeBlocks := uint64(0)
++	for n := blocks; n > 1; {
++		n = (n-1)/(hashBlock/32) + 1
++		treeBlocks += n
++	}
++	if uint64(e.SignatureOffset-e.HashOffset) != (treeBlocks+1)*hashBlock {
++		return errors.New("signed EROFS: incorrect verity tree extent")
++	}
++	fs := e.superblock[:]
++	if _, err := r.ReadAt(fs, superOffset); err != nil {
++		return err
++	}
++	blockBits := fs[12]
++	fsSize := uint64(u32(fs[36:40])) << blockBits
++	if blockBits < 9 || blockBits > 12 || u32(fs[:]) != 0xe0f5e1e2 ||
++		fsSize < superOffset+uint64(len(fs)) ||
++		(fsSize+dataAlignment-1)&^uint64(dataAlignment-1) != uint64(e.HashOffset) ||
++		binary.LittleEndian.Uint16(fs[86:88]) != 0 {
++		return errors.New("signed EROFS: invalid or multi-device EROFS geometry")
++	}
++	e.DataBlockSize = uint32(dataBlock)
++	e.HashBlockSize = uint32(hashBlock)
++	e.Salt = bytes.Clone(sb[88 : 88+int(saltSize)])
++	return nil
++}
++
++// InspectLayout identifies signed native EROFS when reopening a cached layer
++// without its OCI media type. The footer and verity superblock identify the
++// format. A .signed marker requires a valid envelope even if the magic is
++// missing or damaged. The marker contains no mapping metadata: the root hash,
++// offsets, and signature are in the layer blob itself.
++func InspectLayout(path string) (*Envelope, error) {
++	fi, err := os.Stat(path)
++	if err != nil {
++		return nil, err
++	}
++	_, markerErr := os.Stat(path + Marker)
++	if markerErr != nil && !errors.Is(markerErr, os.ErrNotExist) {
++		return nil, markerErr
++	}
++	if !fi.Mode().IsRegular() {
++		if markerErr == nil {
++			return nil, errors.New("signed EROFS: expected a regular layer blob")
++		}
++		return nil, nil
++	}
++	f, err := os.Open(path)
++	if err != nil {
++		return nil, err
++	}
++	defer f.Close()
++	fi, err = f.Stat()
++	if err != nil {
++		return nil, err
++	}
++	return readLayout(f, fi.Size(), markerErr == nil)
++}
+diff --git a/internal/erofssigned/envelope_test.go b/internal/erofssigned/envelope_test.go
+new file mode 100644
+index 0000000000..4f5cb2db10
+--- /dev/null
++++ b/internal/erofssigned/envelope_test.go
+@@ -0,0 +1,207 @@
++// Copyright The containerd Authors.
++// SPDX-License-Identifier: Apache-2.0
++
++package erofssigned
++
++import (
++	"bytes"
++	"encoding/binary"
++	"encoding/hex"
++	"errors"
++	"io"
++	"math"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++
++	"github.com/stretchr/testify/require"
++)
++
++func fixture(t testing.TB, block uint32, mutate func(*Metadata)) []byte {
++	t.Helper()
++	sig := []byte("opaque signature")
++	offset := int64(8192 + 2*block)
++	b := make([]byte, offset)
++	binary.LittleEndian.PutUint32(b[1024:], 0xe0f5e1e2)
++	b[1036] = 12
++	binary.LittleEndian.PutUint32(b[1060:], 2)
++	copy(b[8192:], "verity\x00\x00")
++	binary.LittleEndian.PutUint32(b[8200:], 1)
++	binary.LittleEndian.PutUint32(b[8204:], 1)
++	copy(b[8224:], "sha256")
++	binary.LittleEndian.PutUint32(b[8256:], block)
++	binary.LittleEndian.PutUint32(b[8260:], block)
++	binary.LittleEndian.PutUint64(b[8264:], 8192/uint64(block))
++	b = append(b, sig...)
++	m := Metadata{footerVersion, strings.Repeat("ab", 32), 8192, offset, int64(len(sig))}
++	if mutate != nil {
++		mutate(&m)
++	}
++	return frame(t, b, m)
++}
++
++func frame(t testing.TB, b []byte, m Metadata) []byte {
++	t.Helper()
++	var footer [FooterSize]byte
++	copy(footer[:8], Magic)
++	binary.LittleEndian.PutUint32(footer[8:12], uint32(m.Version))
++	binary.LittleEndian.PutUint64(footer[12:20], uint64(m.HashOffset))
++	binary.LittleEndian.PutUint64(footer[20:28], uint64(m.SignatureOffset))
++	binary.LittleEndian.PutUint64(footer[28:36], uint64(m.SignatureSize))
++	root, err := hex.DecodeString(m.RootHash)
++	require.NoError(t, err)
++	copy(footer[36:68], root)
++	return append(b, footer[:]...)
++}
++
++func TestRead(t *testing.T) {
++	for _, block := range []uint32{512, 4096} {
++		data := fixture(t, block, nil)
++		e, err := ReadLayout(bytes.NewReader(data), int64(len(data)))
++		require.NoError(t, err)
++		require.Equal(t, int64(8192), e.HashOffset)
++		require.Equal(t, []byte("opaque signature"), e.Signature)
++	}
++	for name, mutate := range map[string]func(*Metadata){
++		"version":    func(m *Metadata) { m.Version++ },
++		"negative":   func(m *Metadata) { m.HashOffset = -4096 },
++		"alignment":  func(m *Metadata) { m.HashOffset++ },
++		"empty tree": func(m *Metadata) { m.SignatureOffset = m.HashOffset },
++		"overlap":    func(m *Metadata) { m.SignatureSize++ },
++		"overflow":   func(m *Metadata) { m.SignatureOffset = math.MaxInt64 },
++		"empty sig":  func(m *Metadata) { m.SignatureSize = 0 },
++		"huge sig":   func(m *Metadata) { m.SignatureSize = maxSignatureSize + 1 },
++	} {
++		t.Run(name, func(t *testing.T) {
++			b := fixture(t, 4096, mutate)
++			_, err := ReadLayout(bytes.NewReader(b), int64(len(b)))
++			require.Error(t, err)
++		})
++	}
++}
++
++func TestReadRejectsMalformed(t *testing.T) {
++	valid := fixture(t, 4096, nil)
++	for name, data := range map[string][]byte{
++		"truncated": valid[:len(valid)-1],
++		"trailing":  append(bytes.Clone(valid), 0),
++		"missing":   valid[:FooterSize-1],
++	} {
++		t.Run(name, func(t *testing.T) {
++			_, err := ReadLayout(bytes.NewReader(data), int64(len(data)))
++			require.Error(t, err)
++		})
++	}
++	for name, mutate := range map[string]func([]byte){
++		"footer magic":   func(b []byte) { b[len(b)-FooterSize] = 0 },
++		"verity version": func(b []byte) { b[8200] = 2 },
++		"data blocks":    func(b []byte) { binary.LittleEndian.PutUint64(b[8264:], math.MaxUint64) },
++		"block size":     func(b []byte) { binary.LittleEndian.PutUint32(b[8256:], 8192) },
++		"hash type":      func(b []byte) { b[8204] = 0 },
++		"salt":           func(b []byte) { binary.LittleEndian.PutUint16(b[8272:], 257) },
++		"extra device":   func(b []byte) { b[1110] = 1 },
++		"coverage":       func(b []byte) { binary.LittleEndian.PutUint32(b[1060:], 3) },
++		"short extent": func(b []byte) {
++			b[1036] = 9
++			binary.LittleEndian.PutUint32(b[1060:], 1)
++		},
++		"superblock": func(b []byte) { b[1024] = 0 },
++	} {
++		t.Run(name, func(t *testing.T) {
++			b := bytes.Clone(valid)
++			mutate(b)
++			_, err := ReadLayout(bytes.NewReader(b), int64(len(b)))
++			require.Error(t, err)
++		})
++	}
++}
++
++func TestVerifySuperblock(t *testing.T) {
++	b := fixture(t, 4096, nil)
++	e, err := ReadLayout(bytes.NewReader(b), int64(len(b)))
++	require.NoError(t, err)
++	r := &countingReaderAt{ReaderAt: bytes.NewReader(b)}
++	require.NoError(t, e.VerifySuperblock(r))
++	require.Equal(t, 128, r.bytesRead)
++	b[superOffset] ^= 1
++	require.ErrorContains(t, e.VerifySuperblock(bytes.NewReader(b)), "differs")
++	fault := errors.New("verity data verification failed")
++	require.ErrorIs(t, e.VerifySuperblock(failingReaderAt{fault}), fault)
++	require.Error(t, e.VerifySuperblock(bytes.NewReader(b[:superOffset+127])))
++}
++
++type failingReaderAt struct{ err error }
++
++func (r failingReaderAt) ReadAt([]byte, int64) (int, error) {
++	return 0, r.err
++}
++
++func TestInspect(t *testing.T) {
++	path := filepath.Join(t.TempDir(), "layer.erofs")
++	require.NoError(t, os.WriteFile(path, fixture(t, 4096, nil), 0600))
++	e, err := InspectLayout(path)
++	require.NoError(t, err)
++	require.NotNil(t, e, "cache paths must recognize signed layers without Apply markers")
++	require.NoError(t, os.WriteFile(path+Marker, nil, 0600))
++	require.NoError(t, os.Truncate(path, 8192))
++	_, err = InspectLayout(path)
++	require.Error(t, err, "cached signed intent must survive a stripped footer")
++	require.NoError(t, os.Remove(path+Marker))
++	e, err = InspectLayout(path)
++	require.NoError(t, err)
++	require.Nil(t, e)
++}
++
++func TestInspectDistinguishesOrdinaryFooterBytes(t *testing.T) {
++	b := fixture(t, 4096, nil)
++	path := filepath.Join(t.TempDir(), "layer.erofs")
++	plain := bytes.Clone(b)
++	clear(plain[8192 : 8192+len(verityMagic)])
++	require.NoError(t, os.WriteFile(path, plain, 0600))
++	e, err := InspectLayout(path)
++	require.NoError(t, err)
++	require.Nil(t, e)
++	_, err = ReadLayout(bytes.NewReader(plain), int64(len(plain)))
++	require.ErrorContains(t, err, "unsupported verity geometry")
++
++	require.NoError(t, os.WriteFile(path+Marker, nil, 0600))
++	_, err = InspectLayout(path)
++	require.ErrorContains(t, err, "unsupported verity geometry")
++	require.NoError(t, os.Remove(path+Marker))
++
++	// Once both format identifiers match, invalid geometry is an error even
++	// without the ingestion marker.
++	b[len(b)-FooterSize+8]++
++	require.NoError(t, os.WriteFile(path, b, 0600))
++	_, err = InspectLayout(path)
++	require.ErrorContains(t, err, "invalid footer")
++}
++
++func TestReadIsBounded(t *testing.T) {
++	b := fixture(t, 4096, nil)
++	r := &countingReaderAt{ReaderAt: bytes.NewReader(b)}
++	_, err := ReadLayout(r, int64(len(b)))
++	require.NoError(t, err)
++	require.Less(t, r.bytesRead, 8192, "mount inspection must not hash the protected data region")
++}
++
++type countingReaderAt struct {
++	io.ReaderAt
++	bytesRead int
++}
++
++func (r *countingReaderAt) ReadAt(p []byte, off int64) (int, error) {
++	n, err := r.ReaderAt.ReadAt(p, off)
++	r.bytesRead += n
++	return n, err
++}
++
++func FuzzRead(f *testing.F) {
++	f.Add([]byte(Magic))
++	f.Add([]byte{})
++	f.Add(fixture(f, 4096, nil))
++	f.Fuzz(func(t *testing.T, b []byte) {
++		_, _ = ReadLayout(bytes.NewReader(b), int64(len(b)))
++	})
++}
+diff --git a/internal/erofssigned/interop_test.go b/internal/erofssigned/interop_test.go
+new file mode 100644
+index 0000000000..b6819fd50e
+--- /dev/null
++++ b/internal/erofssigned/interop_test.go
+@@ -0,0 +1,204 @@
++// Copyright The containerd Authors.
++// SPDX-License-Identifier: Apache-2.0
++
++package erofssigned_test
++
++import (
++	"bytes"
++	_ "crypto/sha512"
++	"encoding/json"
++	"os"
++	"path/filepath"
++	"testing"
++
++	"github.com/containerd/containerd/v2/core/content"
++	"github.com/containerd/containerd/v2/core/images"
++	"github.com/containerd/containerd/v2/core/metadata"
++	"github.com/containerd/containerd/v2/core/mount"
++	"github.com/containerd/containerd/v2/internal/erofssigned"
++	"github.com/containerd/containerd/v2/pkg/labels"
++	"github.com/containerd/containerd/v2/pkg/namespaces"
++	"github.com/containerd/containerd/v2/plugins/content/local"
++	erofsdiff "github.com/containerd/containerd/v2/plugins/diff/erofs"
++	"github.com/containerd/errdefs"
++	"github.com/klauspost/compress/zstd"
++	"github.com/opencontainers/go-digest"
++	"github.com/opencontainers/image-spec/identity"
++	"github.com/opencontainers/image-spec/specs-go"
++	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
++	"github.com/stretchr/testify/require"
++	bolt "go.etcd.io/bbolt"
++)
++
++// The public fixture uses an ephemeral test certificate and pinned producer
++// tools. It has no private key; ingestion does not establish kernel trust.
++func TestPrismNativeIngestion(t *testing.T) {
++	fixture := os.Getenv("PRISM_NATIVE_EROFS_FIXTURE")
++	if fixture == "" {
++		fixture = "testdata/prism-native.erofs"
++	}
++	b, err := os.ReadFile(fixture)
++	require.NoError(t, err)
++	e, err := erofssigned.ReadLayout(bytes.NewReader(b), int64(len(b)))
++	require.NoError(t, err)
++	for _, mode := range []string{"signed", "signed-sha512", "signed-with-legacy-formatting", "disabled", "plain", "zstd", "unknown", "unsigned", "unsigned-footer-magic"} {
++		t.Run(mode, func(t *testing.T) {
++			blob, mt := b, erofssigned.LayerMediaType
++			algorithm := digest.Canonical
++			plain := mode == "unsigned" || mode == "unsigned-footer-magic"
++			switch mode {
++			case "signed-sha512":
++				algorithm = digest.SHA512
++			case "plain":
++				mt = images.MediaTypeErofsLayer
++			case "zstd":
++				w, err := zstd.NewWriter(nil)
++				require.NoError(t, err)
++				blob = w.EncodeAll(b, nil)
++				w.Close()
++				mt = "application/vnd.erofs.layer.v1+zstd"
++			case "unknown":
++				mt = erofssigned.LayerMediaType + "+zstd"
++			case "unsigned":
++				mt = images.MediaTypeErofsLayer
++				blob = b[:e.HashOffset]
++			case "unsigned-footer-magic":
++				mt = images.MediaTypeErofsLayer
++				// Add ordinary padding containing footer-looking bytes, but no
++				// verity superblock, to the original standalone filesystem.
++				blob = make([]byte, len(b))
++				copy(blob, b[:e.HashOffset])
++				copy(blob[len(blob)-erofssigned.FooterSize:], b[len(b)-erofssigned.FooterSize:])
++			}
++			store, err := local.NewStore(t.TempDir())
++			require.NoError(t, err)
++			ctx := t.Context()
++			desc := ocispec.Descriptor{MediaType: mt, Digest: algorithm.FromBytes(blob), Size: int64(len(blob))}
++			require.NoError(t, content.WriteBlob(ctx, store, desc.Digest.Encoded(), bytes.NewReader(blob), desc))
++			dir := t.TempDir()
++			require.NoError(t, os.WriteFile(filepath.Join(dir, ".erofslayer"), nil, 0600))
++			opts := []erofsdiff.DifferOpt{}
++			if mode != "disabled" && mode != "unsigned-footer-magic" {
++				opts = append(opts, erofsdiff.WithSignedDmverity())
++			}
++			if mode == "signed-with-legacy-formatting" {
++				opts = append(opts, erofsdiff.WithDmverity())
++			}
++			result, err := erofsdiff.NewErofsDiffer(store, opts...).Apply(ctx, desc,
++				[]mount.Mount{{Type: "bind", Source: filepath.Join(dir, "fs"), Options: []string{"rw", "rbind"}}})
++			if mode != "signed" && mode != "signed-sha512" && mode != "signed-with-legacy-formatting" && !plain {
++				require.Error(t, err)
++				return
++			}
++			require.NoError(t, err)
++			require.Equal(t, desc, result)
++			path := filepath.Join(dir, "layer.erofs")
++			got, err := os.ReadFile(path)
++			require.NoError(t, err)
++			require.Equal(t, blob, got, "native ingestion must preserve the complete producer blob")
++			envelope, err := erofssigned.InspectLayout(path)
++			require.NoError(t, err)
++			if plain {
++				require.Nil(t, envelope)
++				require.NoFileExists(t, path+erofssigned.Marker)
++			} else {
++				require.Equal(t, e, envelope)
++				require.FileExists(t, path+erofssigned.Marker)
++			}
++		})
++	}
++}
++
++func TestNativeSignatureBytesOwnOrdinaryIdentity(t *testing.T) {
++	b, err := os.ReadFile("testdata/prism-native.erofs")
++	require.NoError(t, err)
++	e, err := erofssigned.ReadLayout(bytes.NewReader(b), int64(len(b)))
++	require.NoError(t, err)
++	changed := bytes.Clone(b)
++	// This deliberately invalid signature tests identity, not authorization.
++	changed[e.SignatureOffset+e.SignatureSize-1] ^= 1
++	localStore, err := local.NewStore(t.TempDir())
++	require.NoError(t, err)
++	db, err := bolt.Open(filepath.Join(t.TempDir(), "metadata.db"), 0600, nil)
++	require.NoError(t, err)
++	mdb := metadata.NewDB(db, localStore, nil)
++	t.Cleanup(func() { require.NoError(t, mdb.Close()) })
++	ctx := namespaces.WithNamespace(t.Context(), "native-test")
++	require.NoError(t, mdb.Init(ctx))
++	store := mdb.ContentStore()
++	var diffids []digest.Digest
++	var layers []ocispec.Descriptor
++	for _, blob := range [][]byte{b, changed} {
++		desc := ocispec.Descriptor{MediaType: erofssigned.LayerMediaType, Digest: digest.FromBytes(blob), Size: int64(len(blob))}
++		require.True(t, images.IsLayerType(desc.MediaType))
++		require.NoError(t, content.WriteBlob(ctx, store, desc.Digest.Encoded(), bytes.NewReader(blob), desc))
++		diffid, err := images.GetDiffID(ctx, store, desc)
++		require.NoError(t, err)
++		require.Equal(t, desc.Digest, diffid)
++		info, err := store.Info(ctx, desc.Digest)
++		require.NoError(t, err)
++		require.Equal(t, diffid.String(), info.Labels[labels.LabelUncompressed])
++		cached, err := images.GetDiffID(ctx, store, desc)
++		require.NoError(t, err)
++		require.Equal(t, diffid, cached)
++		diffids = append(diffids, diffid)
++		layers = append(layers, desc)
++	}
++	require.NotEqual(t, diffids[0], diffids[1])
++	upper := digest.FromString("unchanged upper layer")
++	require.NotEqual(t, identity.ChainID([]digest.Digest{diffids[0], upper}),
++		identity.ChainID([]digest.Digest{diffids[1], upper}))
++	require.NotEqual(t, identity.ChainID([]digest.Digest{digest.FromString("parent A"), diffids[0]}),
++		identity.ChainID([]digest.Digest{digest.FromString("parent B"), diffids[0]}))
++
++	writeBlob := func(mt string, blob []byte) ocispec.Descriptor {
++		t.Helper()
++		desc := ocispec.Descriptor{MediaType: mt, Digest: digest.FromBytes(blob), Size: int64(len(blob))}
++		require.NoError(t, content.WriteBlob(ctx, store, desc.Digest.Encoded(), bytes.NewReader(blob), desc))
++		return desc
++	}
++	shared := writeBlob("application/vnd.erofs.layer.v1", b[:e.HashOffset])
++	imageStore := metadata.NewImageStore(mdb)
++	for i, name := range []string{"old", "new"} {
++		config, err := json.Marshal(ocispec.Image{
++			RootFS: ocispec.RootFS{Type: "layers", DiffIDs: []digest.Digest{diffids[i], shared.Digest}},
++		})
++		require.NoError(t, err)
++		configDesc := writeBlob(ocispec.MediaTypeImageConfig, config)
++		manifest, err := json.Marshal(ocispec.Manifest{
++			Versioned: specs.Versioned{SchemaVersion: 2},
++			MediaType: ocispec.MediaTypeImageManifest,
++			Config:    configDesc,
++			Layers:    []ocispec.Descriptor{layers[i], shared},
++		})
++		require.NoError(t, err)
++		target := writeBlob(ocispec.MediaTypeImageManifest, manifest)
++		require.NoError(t, images.Dispatch(ctx, images.SetChildrenLabels(store, images.ChildrenHandler(store)), nil, target))
++		img := images.Image{Name: name, Target: target}
++		ids, err := img.RootFS(ctx, store, nil)
++		require.NoError(t, err)
++		require.Equal(t, []digest.Digest{diffids[i], shared.Digest}, ids)
++		_, err = imageStore.Create(ctx, img)
++		require.NoError(t, err)
++	}
++	_, err = mdb.GarbageCollect(ctx)
++	require.NoError(t, err)
++	for _, desc := range append(layers, shared) {
++		_, err := store.Info(ctx, desc.Digest)
++		require.NoError(t, err, "ordinary image ownership must retain both signature variants and shared layers")
++	}
++	require.NoError(t, imageStore.Delete(ctx, "old"))
++	_, err = mdb.GarbageCollect(ctx)
++	require.NoError(t, err)
++	_, err = store.Info(ctx, layers[0].Digest)
++	require.ErrorIs(t, err, errdefs.ErrNotFound)
++	for _, desc := range []ocispec.Descriptor{layers[1], shared} {
++		_, err := store.Info(ctx, desc.Digest)
++		require.NoError(t, err)
++	}
++	require.NoError(t, imageStore.Delete(ctx, "new"))
++	_, err = mdb.GarbageCollect(ctx)
++	require.NoError(t, err)
++	_, err = store.Info(ctx, shared.Digest)
++	require.ErrorIs(t, err, errdefs.ErrNotFound)
++}
+diff --git a/internal/ipe/audit_linux.go b/internal/ipe/audit_linux.go
+new file mode 100644
+index 0000000000..0dbc18cad1
+--- /dev/null
++++ b/internal/ipe/audit_linux.go
+@@ -0,0 +1,51 @@
++// Copyright The containerd Authors.
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//     http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++package ipe
++
++import (
++	"os"
++	"path/filepath"
++	"strings"
++
++	"golang.org/x/sys/unix"
++)
++
++// InAuditMode reports whether an active Linux IPE policy is in audit mode.
++// An unavailable or unreadable policy state does not permit audit fallback.
++func InAuditMode() bool {
++	const root = "/sys/kernel/security/ipe"
++	var st unix.Statfs_t
++	return unix.Statfs(root, &st) == nil && st.Type == unix.SECURITYFS_MAGIC && inAuditMode(root)
++}
++
++// inAuditMode requires an active policy and an enforce value of 0.
++func inAuditMode(root string) bool {
++	policies := filepath.Join(root, "policies")
++	entries, err := os.ReadDir(policies)
++	if err != nil {
++		return false
++	}
++	for _, entry := range entries {
++		if !entry.IsDir() {
++			continue
++		}
++		active, err := os.ReadFile(filepath.Join(policies, entry.Name(), "active"))
++		if err == nil && strings.TrimSpace(string(active)) == "1" {
++			enforce, err := os.ReadFile(filepath.Join(root, "enforce"))
++			return err == nil && strings.TrimSpace(string(enforce)) == "0"
++		}
++	}
++	return false
++}
+diff --git a/internal/ipe/audit_linux_test.go b/internal/ipe/audit_linux_test.go
+new file mode 100644
+index 0000000000..019b888464
+--- /dev/null
++++ b/internal/ipe/audit_linux_test.go
+@@ -0,0 +1,42 @@
++// Copyright The containerd Authors.
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//     http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++package ipe
++
++import (
++	"os"
++	"path/filepath"
++	"testing"
++
++	"github.com/stretchr/testify/require"
++)
++
++func TestInAuditMode(t *testing.T) {
++	root := t.TempDir()
++	require.False(t, inAuditMode(root))
++	policy := filepath.Join(root, "policies", "test-policy")
++	require.NoError(t, os.MkdirAll(policy, 0700))
++	active := filepath.Join(policy, "active")
++	enforce := filepath.Join(root, "enforce")
++	require.NoError(t, os.WriteFile(active, []byte("1\n"), 0600))
++	require.False(t, inAuditMode(root), "missing enforce state")
++	require.NoError(t, os.WriteFile(enforce, []byte("1\n"), 0600))
++	require.False(t, inAuditMode(root), "enforcing")
++	require.NoError(t, os.WriteFile(enforce, []byte("unknown\n"), 0600))
++	require.False(t, inAuditMode(root), "unrecognized enforce state")
++	require.NoError(t, os.WriteFile(enforce, []byte("0\n"), 0600))
++	require.True(t, inAuditMode(root))
++	require.NoError(t, os.WriteFile(active, []byte("0\n"), 0600))
++	require.False(t, inAuditMode(root), "audit setting without an active policy")
++}
+diff --git a/plugins/diff/erofs/differ.go b/plugins/diff/erofs/differ.go
+index 926f6e8f13..236ade5cc0 100644
+--- a/plugins/diff/erofs/differ.go
++++ b/plugins/diff/erofs/differ.go
+@@ -18,6 +18,7 @@ package erofs
+ 
+ import (
+ 	"context"
++	"errors"
+ 	"fmt"
+ 	"io"
+ 	"os"
+@@ -33,6 +34,7 @@ import (
+ 	"github.com/containerd/containerd/v2/core/diff"
+ 	"github.com/containerd/containerd/v2/core/images"
+ 	"github.com/containerd/containerd/v2/core/mount"
++	"github.com/containerd/containerd/v2/internal/erofssigned"
+ 	"github.com/containerd/containerd/v2/internal/erofsutils"
+ 
+ 	"github.com/google/uuid"
+@@ -54,6 +56,8 @@ type erofsDiff struct {
+ 	enableTarIndex bool
+ 	// enableDmverity enables formatting layers with dm-verity after creation
+ 	enableDmverity bool
++	// enableSignedDmverity accepts native layers with embedded dm-verity data.
++	enableSignedDmverity bool
+ }
+ 
+ // DifferOpt is an option for configuring the erofs differ
+@@ -80,6 +84,13 @@ func WithDmverity() DifferOpt {
+ 	}
+ }
+ 
++// WithSignedDmverity enables ingestion of native EROFS layers with embedded dm-verity data.
++func WithSignedDmverity() DifferOpt {
++	return func(d *erofsDiff) {
++		d.enableSignedDmverity = true
++	}
++}
++
+ // NewErofsDiffer creates a new EROFS differ with the provided options
+ func NewErofsDiffer(store content.Store, opts ...DifferOpt) differ {
+ 	d := &erofsDiff{
+@@ -115,8 +126,14 @@ func (s erofsDiff) Apply(ctx context.Context, desc ocispec.Descriptor, mounts []
+ 		fastcopy       bool
+ 	)
+ 	diffLayerType := desc.MediaType
++	signed := diffLayerType == erofssigned.LayerMediaType
+ 	native := erofsutils.IsErofsMediaType(diffLayerType)
+-	if native {
++	if signed {
++		if !s.enableSignedDmverity {
++			// Signed dmverity layers are not allowed if the differ is not configured to handle them.
++			return emptyDesc, fmt.Errorf("signed native EROFS is disabled")
++		}
++	} else if native {
+ 		base, ext, hasExt := strings.Cut(diffLayerType, "+")
+ 		// Mimic the OCI layer for EROFS blobs for diff.NewProcessorChain(), so
+ 		// there is no need to bother with too much unrelated logic for now.
+@@ -168,9 +185,16 @@ func (s erofsDiff) Apply(ctx context.Context, desc ocispec.Descriptor, mounts []
+ 		if err != nil {
+ 			return emptyDesc, err
+ 		}
++		// Reject signed layers that are declared as unsigned EROFS blobs
++		if err := rejectSignedEnvelopeOnPlainEROFSPath(layerBlobPath); err != nil {
++			return emptyDesc, errors.Join(err, os.Remove(layerBlobPath))
++		}
+ 		log.G(ctx).WithField("path", layerBlobPath).Debug("Applied layer with uncompressed EROFS blob")
+ 		return desc, nil
+ 	}
++	if signed {
++		return s.applySigned(desc, content.NewReader(ra), layerBlobPath)
++	}
+ 
+ 	processor := diff.NewProcessorChain(diffLayerType, content.NewReader(ra))
+ 	for {
+@@ -201,6 +225,10 @@ func (s erofsDiff) Apply(ctx context.Context, desc ocispec.Descriptor, mounts []
+ 		if err != nil {
+ 			return emptyDesc, err
+ 		}
++		// Reject mislabeled signed blobs after decompression.
++		if err := rejectSignedEnvelopeOnPlainEROFSPath(layerBlobPath); err != nil {
++			return emptyDesc, errors.Join(err, os.Remove(layerBlobPath))
++		}
+ 		log.G(ctx).WithField("path", layerBlobPath).Debug("Applied layer with compressed EROFS blob")
+ 	} else if s.enableTarIndex {
+ 		// Use the tar index method: generate tar index and append tar
+diff --git a/plugins/diff/erofs/plugin/plugin.go b/plugins/diff/erofs/plugin/plugin.go
+index 955fa26655..b4f02e671f 100644
+--- a/plugins/diff/erofs/plugin/plugin.go
++++ b/plugins/diff/erofs/plugin/plugin.go
+@@ -18,6 +18,7 @@ package plugin
+ 
+ import (
+ 	"fmt"
++	"runtime"
+ 
+ 	"github.com/containerd/platforms"
+ 	"github.com/containerd/plugin"
+@@ -42,6 +43,10 @@ type Config struct {
+ 	// EnableDmverity enables dm-verity formatting for EROFS layers
+ 	// Linux only
+ 	EnableDmverity bool `toml:"enable_dmverity"`
++
++	// EnableSignedDmverityErofs enables native EROFS layers with embedded dm-verity signatures.
++	// Linux only
++	EnableSignedDmverityErofs bool `toml:"signed_dmverity_erofs"`
+ }
+ 
+ func init() {
+@@ -96,6 +101,13 @@ func init() {
+ 				opts = append(opts, erofs.WithDmverity())
+ 			}
+ 
++			if config.EnableSignedDmverityErofs {
++				if runtime.GOOS != "linux" {
++					return nil, fmt.Errorf("signed native EROFS requires Linux")
++				}
++				opts = append(opts, erofs.WithSignedDmverity())
++			}
++
+ 			return erofs.NewErofsDiffer(cs, opts...), nil
+ 		},
+ 	})
+diff --git a/plugins/diff/erofs/signed.go b/plugins/diff/erofs/signed.go
+new file mode 100644
+index 0000000000..75a50715dd
+--- /dev/null
++++ b/plugins/diff/erofs/signed.go
+@@ -0,0 +1,73 @@
++// Copyright The containerd Authors.
++// SPDX-License-Identifier: Apache-2.0
++
++package erofs
++
++import (
++	"errors"
++	"fmt"
++	"io"
++	"os"
++
++	"github.com/containerd/containerd/v2/internal/erofssigned"
++	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
++)
++
++// rejectSignedEnvelopeOnPlainEROFSPath prevents mislabeled blobs from bypassing signed ingestion.
++func rejectSignedEnvelopeOnPlainEROFSPath(path string) error {
++	e, err := erofssigned.InspectLayout(path)
++	if err != nil {
++		return err
++	}
++	if e != nil {
++		return fmt.Errorf("signed EROFS envelope requires media type %q", erofssigned.LayerMediaType)
++	}
++	return nil
++}
++
++// applySigned copies the signed blob into the snapshot and validates its size,
++// digest, and envelope.
++func (s erofsDiff) applySigned(desc ocispec.Descriptor, r io.Reader, path string) (_ ocispec.Descriptor, retErr error) {
++	if err := desc.Digest.Validate(); err != nil {
++		return emptyDesc, err
++	}
++	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
++	if err != nil {
++		return emptyDesc, err
++	}
++	createdSignedMarker := false
++	defer func() {
++		retErr = errors.Join(retErr, f.Close())
++		if retErr != nil {
++			retErr = errors.Join(retErr, os.Remove(path))
++			if createdSignedMarker {
++				retErr = errors.Join(retErr, os.Remove(path+erofssigned.Marker))
++			}
++		}
++	}()
++	d := desc.Digest.Algorithm().Digester()
++	n, err := io.Copy(io.MultiWriter(f, d.Hash()), r)
++	if err != nil {
++		return emptyDesc, err
++	}
++	if n != desc.Size || d.Digest() != desc.Digest {
++		return emptyDesc, errors.New("signed EROFS: layer digest or size mismatch")
++	}
++	if _, err := erofssigned.ReadLayout(f, n); err != nil {
++		return emptyDesc, err
++	}
++	if err := f.Sync(); err != nil {
++		return emptyDesc, err
++	}
++	// The empty .signed marker keeps a missing or damaged envelope from being
++	// mistaken for an ordinary unsigned EROFS layer on reopen.
++	signedMarkerFile, err := os.OpenFile(path+erofssigned.Marker, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
++	if err != nil {
++		return emptyDesc, err
++	}
++	createdSignedMarker = true
++	if err := signedMarkerFile.Close(); err != nil {
++		return emptyDesc, err
++	}
++	return desc, nil
++}
+diff --git a/plugins/diff/erofs/signed_test.go b/plugins/diff/erofs/signed_test.go
+new file mode 100644
+index 0000000000..545cc7d680
+--- /dev/null
++++ b/plugins/diff/erofs/signed_test.go
+@@ -0,0 +1,77 @@
++// Copyright The containerd Authors.
++// SPDX-License-Identifier: Apache-2.0
++
++package erofs
++
++import (
++	"bytes"
++	"errors"
++	"os"
++	"path/filepath"
++	"testing"
++
++	"github.com/containerd/containerd/v2/internal/erofssigned"
++	"github.com/opencontainers/go-digest"
++	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
++	"github.com/stretchr/testify/require"
++)
++
++func TestApplySignedFailureCleanup(t *testing.T) {
++	b := []byte("not a signed native layer")
++	desc := ocispec.Descriptor{MediaType: erofssigned.LayerMediaType, Digest: digest.FromBytes(b), Size: int64(len(b))}
++	for _, mode := range []string{"framing", "digest", "size", "reader"} {
++		t.Run(mode, func(t *testing.T) {
++			path := filepath.Join(t.TempDir(), "layer.erofs")
++			d := desc
++			switch mode {
++			case "digest":
++				d.Digest = digest.FromString("different")
++			case "size":
++				d.Size++
++			}
++			var err error
++			if mode == "reader" {
++				_, err = (erofsDiff{}).applySigned(d, failingReader{}, path)
++			} else {
++				_, err = (erofsDiff{}).applySigned(d, bytes.NewReader(b), path)
++			}
++			require.Error(t, err)
++			_, err = os.Stat(path)
++			require.ErrorIs(t, err, os.ErrNotExist)
++			_, err = os.Stat(path + erofssigned.Marker)
++			require.ErrorIs(t, err, os.ErrNotExist)
++		})
++	}
++	t.Run("does not overwrite an existing layer", func(t *testing.T) {
++		path := filepath.Join(t.TempDir(), "layer.erofs")
++		require.NoError(t, os.WriteFile(path, b, 0600))
++		_, err := (erofsDiff{}).applySigned(desc, bytes.NewReader(b), path)
++		require.ErrorIs(t, err, os.ErrExist)
++		retained, err := os.ReadFile(path)
++		require.NoError(t, err)
++		require.Equal(t, b, retained)
++	})
++}
++
++func TestApplySignedPreservesOpaqueSignature(t *testing.T) {
++	b, err := os.ReadFile("../../../internal/erofssigned/testdata/prism-native.erofs")
++	require.NoError(t, err)
++	e, err := erofssigned.ReadLayout(bytes.NewReader(b), int64(len(b)))
++	require.NoError(t, err)
++	clear(b[e.SignatureOffset : e.SignatureOffset+e.SignatureSize])
++	desc := ocispec.Descriptor{MediaType: erofssigned.LayerMediaType, Digest: digest.FromBytes(b), Size: int64(len(b))}
++	path := filepath.Join(t.TempDir(), "layer.erofs")
++	got, err := (erofsDiff{}).applySigned(desc, bytes.NewReader(b), path)
++	require.NoError(t, err)
++	require.Equal(t, desc, got)
++	retained, err := os.ReadFile(path)
++	require.NoError(t, err)
++	require.Equal(t, b, retained)
++	require.FileExists(t, path+erofssigned.Marker)
++}
++
++type failingReader struct{}
++
++func (failingReader) Read([]byte) (int, error) {
++	return 0, errors.New("test reader failed")
++}
+diff --git a/plugins/mount/erofs/plugin_linux.go b/plugins/mount/erofs/plugin_linux.go
+index ad96089660..e142f53aab 100644
+--- a/plugins/mount/erofs/plugin_linux.go
++++ b/plugins/mount/erofs/plugin_linux.go
+@@ -54,6 +54,17 @@ func (h *erofsMountHandler) Mount(ctx context.Context, m mount.Mount, mp string,
+ 		return mount.ActiveMount{}, errdefs.ErrNotImplemented
+ 	}
+ 
++	envelope, err := inspectSignedMount(m)
++	if err != nil {
++		return mount.ActiveMount{}, err
++	}
++	if envelope != nil {
++		if err := os.MkdirAll(mp, 0700); err != nil {
++			return mount.ActiveMount{}, err
++		}
++		return mountSigned(m, mp, envelope)
++	}
++
+ 	var dmverityDevice string
+ 	defer func() {
+ 		if retErr == nil || dmverityDevice == "" {
+@@ -105,7 +116,7 @@ func (h *erofsMountHandler) Mount(ctx context.Context, m mount.Mount, mp string,
+ 		return mount.ActiveMount{}, err
+ 	}
+ 
+-	err := error(unix.ENOTBLK)
++	err = unix.ENOTBLK
+ 	if !forceloop {
+ 		// Try to use file-backed mount feature if available (Linux 6.12+) first
+ 		err = doMount(m, mp)
+@@ -245,7 +256,23 @@ func (h *erofsMountHandler) Unmount(ctx context.Context, path string) error {
+ 
+ 	err = mount.Unmount(path, 0)
+ 
+-	if deviceName != "" {
++	signed := strings.HasPrefix(deviceName, signedMapperPrefix)
++	// A pre-mount crash leaves no device name, so check the record even then.
++	if err == nil || os.IsNotExist(err) {
++		id, recordErr := readSignedMapperUUID(path)
++		if recordErr != nil {
++			return recordErr
++		}
++		if id != "" {
++			// Leave the record for the manager to remove after successful cleanup.
++			return dmverity.CloseSignedMapper(id)
++		}
++		if signed {
++			return fmt.Errorf("missing ownership record for signed EROFS device %q", deviceName)
++		}
++	}
++
++	if deviceName != "" && !signed {
+ 		log.G(ctx).WithFields(log.Fields{
+ 			"mount-point": path,
+ 			"device":      deviceName,
+diff --git a/plugins/mount/erofs/signed_linux.go b/plugins/mount/erofs/signed_linux.go
+new file mode 100644
+index 0000000000..8995b46075
+--- /dev/null
++++ b/plugins/mount/erofs/signed_linux.go
+@@ -0,0 +1,199 @@
++// Copyright The containerd Authors.
++// SPDX-License-Identifier: Apache-2.0
++
++package erofs
++
++import (
++	"encoding/hex"
++	"errors"
++	"fmt"
++	"io"
++	"os"
++	"path/filepath"
++	"slices"
++	"strings"
++	"time"
++
++	"github.com/containerd/containerd/v2/core/mount"
++	"github.com/containerd/containerd/v2/internal/dmverity"
++	"github.com/containerd/containerd/v2/internal/erofssigned"
++	"github.com/containerd/containerd/v2/internal/ipe"
++	"github.com/containerd/continuity"
++	"github.com/containerd/log"
++	"github.com/google/uuid"
++	"github.com/moby/sys/mountinfo"
++	"golang.org/x/sys/unix"
++)
++
++const (
++	signedMapperPrefix = "containerd-erofs-signed-"
++	mapperRecord       = ".signed-verity-uuid"
++)
++
++// inspectSignedMount returns the parsed envelope for a signed source, or nil
++// for an ordinary layer. It rejects missing required envelopes, conflicting
++// options, and signed layers supplied as extra devices.
++func inspectSignedMount(m mount.Mount) (*erofssigned.Envelope, error) {
++	marked := slices.Contains(m.Options, erofssigned.MountOption)
++	envelope, err := erofssigned.InspectLayout(m.Source)
++	if err != nil {
++		return nil, err
++	}
++	if marked && envelope == nil {
++		return nil, errors.New("signed EROFS envelope is missing")
++	}
++	if envelope != nil {
++		// Allow only options for a read-only, single-device signed mount.
++		for _, opt := range m.Options {
++			switch opt {
++			case "ro", "loop", erofssigned.MountOption:
++			default:
++				return nil, fmt.Errorf("conflicting signed EROFS mount option %q", opt)
++			}
++		}
++	}
++	// Extra devices bypass signed activation, so reject signed layers there.
++	for _, opt := range m.Options {
++		if source, ok := strings.CutPrefix(opt, "device="); ok {
++			extra, err := erofssigned.InspectLayout(source)
++			if err != nil {
++				return nil, err
++			}
++			if extra != nil {
++				return nil, errors.New("signed EROFS cannot be mounted as an extra device")
++			}
++		}
++	}
++	return envelope, nil
++}
++
++// mountSigned attempts signature verification before considering IPE audit fallback.
++func mountSigned(m mount.Mount, mp string, e *erofssigned.Envelope) (_ mount.ActiveMount, retErr error) {
++	mapperUUID, err := recordMapperUUID(mp)
++	if err != nil {
++		return mount.ActiveMount{}, err
++	}
++	mapperName := signedMapperPrefix + mapperUUID
++	verityOpts := dmverity.DmverityOptions{
++		NoSuperblock:  true,
++		DataBlocks:    uint64(e.HashOffset) / uint64(e.DataBlockSize),
++		HashOffset:    uint64(e.HashOffset) + uint64(e.HashBlockSize),
++		DataBlockSize: e.DataBlockSize,
++		HashBlockSize: e.HashBlockSize,
++		Salt:          hex.EncodeToString(e.Salt),
++	}
++	expectedDeviceNumber, err := dmverity.OpenSigned(m.Source, mapperName, mapperUUID, e.RootHash, verityOpts, e.Signature)
++	var signatureRejection error
++	if err != nil {
++		// Retry without the signature only after a signature rejection in IPE audit mode.
++		if !dmverity.IsSignatureRejection(err) || !ipe.InAuditMode() {
++			return mount.ActiveMount{}, err
++		}
++		signatureRejection = err
++		// The first UUID remains recorded until its mapper is gone.
++		mapperUUID, err = recordMapperUUID(mp)
++		if err != nil {
++			return mount.ActiveMount{}, errors.Join(signatureRejection, err)
++		}
++		mapperName = signedMapperPrefix + "audit-" + mapperUUID
++		expectedDeviceNumber, err = dmverity.OpenIntegrity(m.Source, mapperName, mapperUUID, e.RootHash, verityOpts)
++		if err != nil {
++			return mount.ActiveMount{}, errors.Join(signatureRejection, fmt.Errorf("activate audit-only EROFS integrity mapper: %w", err))
++		}
++	}
++	defer func() {
++		if retErr != nil {
++			retErr = errors.Join(retErr, signatureRejection, dmverity.CloseSignedMapper(mapperUUID))
++		}
++	}()
++	mapperPath := dmverity.DevicePath(mapperName)
++	verified, err := openMapperDevice(mapperPath, expectedDeviceNumber)
++	if err != nil {
++		return mount.ActiveMount{}, err
++	}
++	defer verified.Close()
++	if err := e.VerifySuperblock(verified); err != nil {
++		return mount.ActiveMount{}, err
++	}
++	verifiedMount := mount.Mount{Type: "erofs", Source: mapperPath, Options: []string{"ro"}}
++	if err := doMount(verifiedMount, mp); err != nil {
++		return mount.ActiveMount{}, err
++	}
++	t := time.Now()
++	if signatureRejection != nil {
++		log.L.WithError(signatureRejection).WithField("source", m.Source).Warn("mounted signed EROFS for IPE audit without signer trust")
++	}
++	return mount.ActiveMount{Mount: verifiedMount, MountPoint: mp, MountedAt: &t}, nil
++}
++
++func recordMapperUUID(mp string) (string, error) {
++	id := uuid.NewString()
++	if err := continuity.AtomicWriteFile(filepath.Join(mp, mapperRecord), []byte(id), 0600); err != nil {
++		return "", fmt.Errorf("record signed EROFS mapper UUID: %w", err)
++	}
++	return id, nil
++}
++
++// readSignedMapperUUID lets cleanup identify a mapper even if containerd crashed
++// before mounting it. A mounted layer hides the ownership record, so read it
++// only from an unmounted target. A missing record returns an empty string.
++func readSignedMapperUUID(mp string) (string, error) {
++	mounted, err := mountinfo.Mounted(mp)
++	switch {
++	case os.IsNotExist(err):
++		return "", nil
++	case err != nil:
++		return "", err
++	case mounted:
++		return "", fmt.Errorf("EROFS target %q is still mounted", mp)
++	}
++	path := filepath.Join(mp, mapperRecord)
++	f, err := os.OpenFile(path, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
++	if err != nil {
++		if os.IsNotExist(err) {
++			return "", nil
++		}
++		return "", fmt.Errorf("open signed EROFS mapper record: %w", err)
++	}
++	defer f.Close()
++
++	if st, err := f.Stat(); err != nil {
++		return "", err
++	} else if !st.Mode().IsRegular() {
++		return "", fmt.Errorf("invalid signed EROFS mapper record %q", path)
++	}
++	// Read one extra byte so a valid UUID followed by trailing data is rejected.
++	const uuidLen = 36
++	b, err := io.ReadAll(io.LimitReader(f, uuidLen+1))
++	if err != nil {
++		return "", fmt.Errorf("read signed EROFS mapper UUID: %w", err)
++	}
++	text := string(b)
++	id, err := uuid.Parse(text)
++	if err != nil || id.Version() != 4 || id.Variant() != uuid.RFC4122 || id.String() != text {
++		return "", fmt.Errorf("invalid signed EROFS mapper UUID in %q", path)
++	}
++	return text, nil
++}
++
++// openMapperDevice waits for the device node and checks that the opened file
++// is a block device with the number returned by mapper activation.
++func openMapperDevice(mapperPath string, expectedDeviceNumber uint64) (*os.File, error) {
++	if err := waitForDevice(mapperPath); err != nil {
++		return nil, err
++	}
++	f, err := os.Open(mapperPath)
++	if err != nil {
++		return nil, err
++	}
++	var st unix.Stat_t
++	if err := unix.Fstat(int(f.Fd()), &st); err != nil {
++		f.Close()
++		return nil, err
++	}
++	if st.Mode&unix.S_IFMT != unix.S_IFBLK || uint64(st.Rdev) != expectedDeviceNumber { //nolint:unconvert // Rdev is uint32 on Linux MIPS.
++		f.Close()
++		return nil, fmt.Errorf("signed EROFS: %s is not the activated device", mapperPath)
++	}
++	return f, nil
++}
+diff --git a/plugins/mount/erofs/signed_linux_test.go b/plugins/mount/erofs/signed_linux_test.go
+new file mode 100644
+index 0000000000..3b21682056
+--- /dev/null
++++ b/plugins/mount/erofs/signed_linux_test.go
+@@ -0,0 +1,71 @@
++// Copyright The containerd Authors.
++// SPDX-License-Identifier: Apache-2.0
++
++package erofs
++
++import (
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++
++	"github.com/containerd/containerd/v2/core/mount"
++	"github.com/containerd/containerd/v2/internal/erofssigned"
++	"github.com/stretchr/testify/require"
++	"golang.org/x/sys/unix"
++)
++
++func TestInspectSignedMount(t *testing.T) {
++	const source = "../../../internal/erofssigned/testdata/prism-native.erofs"
++	envelope, err := inspectSignedMount(mount.Mount{Type: "erofs", Source: source})
++	require.NoError(t, err)
++	require.NotNil(t, envelope)
++	plain := filepath.Join(t.TempDir(), "plain")
++	require.NoError(t, os.WriteFile(plain, []byte("plain"), 0600))
++	for _, m := range []mount.Mount{
++		{Source: plain, Options: []string{erofssigned.MountOption}},
++		{Source: plain, Options: []string{"device=" + source}},
++		{Source: source, Options: []string{"rw"}},
++		{Source: source, Options: []string{"device=sidecar"}},
++	} {
++		_, err := inspectSignedMount(m)
++		require.Error(t, err)
++	}
++}
++
++func TestReadSignedMapperUUID(t *testing.T) {
++	dir := t.TempDir()
++	path := filepath.Join(dir, mapperRecord)
++	id, err := readSignedMapperUUID(dir)
++	require.NoError(t, err)
++	require.Empty(t, id)
++
++	first, err := recordMapperUUID(dir)
++	require.NoError(t, err)
++	second, err := recordMapperUUID(dir)
++	require.NoError(t, err)
++	require.NotEqual(t, first, second)
++	id, err = readSignedMapperUUID(dir)
++	require.NoError(t, err)
++	require.Equal(t, second, id)
++
++	for _, invalid := range []string{
++		"01C41015-C737-4161-B8D9-614EC347189B",
++		"01c41015-c737-4161-08d9-614ec347189b",
++		"01c41015-c737-5161-b8d9-614ec347189b",
++		second + "\n",
++		strings.Repeat("x", 37),
++	} {
++		require.NoError(t, os.WriteFile(path, []byte(invalid), 0600))
++		_, err = readSignedMapperUUID(dir)
++		require.Error(t, err)
++	}
++	require.NoError(t, os.Remove(path))
++	require.NoError(t, unix.Mkfifo(path, 0600))
++	_, err = readSignedMapperUUID(dir)
++	require.Error(t, err)
++	require.NoError(t, os.Remove(path))
++	require.NoError(t, os.Symlink(filepath.Join(dir, "absent"), path))
++	_, err = readSignedMapperUUID(dir)
++	require.ErrorIs(t, err, unix.ELOOP)
++}
+diff --git a/plugins/mount/fsview/erofs/erofs.go b/plugins/mount/fsview/erofs/erofs.go
+index 8039b33500..72e372e6d6 100644
+--- a/plugins/mount/fsview/erofs/erofs.go
++++ b/plugins/mount/fsview/erofs/erofs.go
+@@ -25,6 +25,7 @@ import (
+ 	"strings"
+ 
+ 	"github.com/containerd/containerd/v2/core/mount"
++	"github.com/containerd/containerd/v2/internal/erofssigned"
+ 	"github.com/containerd/containerd/v2/internal/fsview"
+ 	"github.com/containerd/errdefs"
+ 	"github.com/erofs/go-erofs"
+@@ -42,6 +43,26 @@ func handleMount(m mount.Mount) (fsview.View, error) {
+ 	if m.Type != "erofs" {
+ 		return nil, errdefs.ErrNotImplemented
+ 	}
++	for _, opt := range m.Options {
++		// Honor the signed mount requirement even if the envelope is missing.
++		if opt == erofssigned.MountOption {
++			return nil, errdefs.ErrNotImplemented
++		}
++		if source, ok := strings.CutPrefix(opt, "device="); ok && source != "" {
++			// A merged fsmeta must not read a signed extra device as a raw blob.
++			if e, err := erofssigned.InspectLayout(source); err != nil {
++				return nil, err
++			} else if e != nil {
++				return nil, errdefs.ErrNotImplemented
++			}
++		}
++	}
++	// Require a verified mount for a signed source even without the mount option.
++	if e, err := erofssigned.InspectLayout(m.Source); err != nil {
++		return nil, err
++	} else if e != nil {
++		return nil, errdefs.ErrNotImplemented
++	}
+ 
+ 	f, err := os.Open(m.Source)
+ 	if err != nil {
+diff --git a/plugins/snapshots/erofs/erofs.go b/plugins/snapshots/erofs/erofs.go
+index 66ec66eae3..9315087b3d 100644
+--- a/plugins/snapshots/erofs/erofs.go
++++ b/plugins/snapshots/erofs/erofs.go
+@@ -32,6 +32,7 @@ import (
+ 	"github.com/containerd/containerd/v2/core/snapshots"
+ 	"github.com/containerd/containerd/v2/core/snapshots/storage"
+ 	"github.com/containerd/containerd/v2/internal/dmverity"
++	"github.com/containerd/containerd/v2/internal/erofssigned"
+ 	"github.com/containerd/containerd/v2/internal/fsverity"
+ 	"github.com/containerd/containerd/v2/internal/userns"
+ )
+@@ -266,6 +267,10 @@ func (s *snapshotter) mountFsMeta(snap storage.Snapshot, id int) (mount.Mount, b
+ 	}
+ 	for j := len(snap.ParentIDs) - 1; j >= id; j-- {
+ 		path := s.layerBlobPath(snap.ParentIDs[j])
++		// Signed lowers need individual verified mounts, not a merged fsmeta.
++		if e, err := erofssigned.InspectLayout(path); err != nil || e != nil {
++			return mount.Mount{}, false
++		}
+ 		m.Options = append(m.Options, "device="+path)
+ 	}
+ 	return m, true
+@@ -314,6 +319,13 @@ func (s *snapshotter) applyDmverityPolicy(layerBlob string) (string, error) {
+ func (s *snapshotter) createErofsMount(layerBlob string) (mount.Mount, error) {
+ 	options := []string{"ro", "loop"}
+ 
++	if envelope, err := s.inspectSignedLayer(layerBlob); err != nil {
++		return mount.Mount{}, err
++	} else if envelope != nil {
++		options = append(options, erofssigned.MountOption)
++		return mount.Mount{Type: "erofs", Source: layerBlob, Options: options}, nil
++	}
++
+ 	if dmverityOpt, err := s.applyDmverityPolicy(layerBlob); err != nil {
+ 		return mount.Mount{}, err
+ 	} else if dmverityOpt != "" {
+@@ -327,6 +339,17 @@ func (s *snapshotter) createErofsMount(layerBlob string) (mount.Mount, error) {
+ 	}, nil
+ }
+ 
++func (s *snapshotter) inspectSignedLayer(blob string) (*erofssigned.Envelope, error) {
++	e, err := erofssigned.InspectLayout(blob)
++	if err != nil || e == nil {
++		return nil, err
++	}
++	if s.dmverityMode == "off" {
++		return nil, fmt.Errorf("signed EROFS requires dm-verity; dmverity_mode is off")
++	}
++	return e, nil
++}
++
+ func (s *snapshotter) mounts(snap storage.Snapshot, info snapshots.Info) ([]mount.Mount, error) {
+ 	var options []string
+ 
+diff --git a/plugins/snapshots/erofs/erofs_linux_test.go b/plugins/snapshots/erofs/erofs_linux_test.go
+index 2f3b89ba27..5316feb080 100644
+--- a/plugins/snapshots/erofs/erofs_linux_test.go
++++ b/plugins/snapshots/erofs/erofs_linux_test.go
+@@ -37,6 +37,7 @@ import (
+ 	"github.com/containerd/containerd/v2/core/snapshots/storage"
+ 	"github.com/containerd/containerd/v2/core/snapshots/testsuite"
+ 	"github.com/containerd/containerd/v2/internal/dmverity"
++	"github.com/containerd/containerd/v2/internal/erofssigned"
+ 	"github.com/containerd/containerd/v2/internal/erofsutils"
+ 	"github.com/containerd/containerd/v2/internal/fsverity"
+ 	"github.com/containerd/containerd/v2/pkg/archive/tartest"
+@@ -739,6 +740,7 @@ func TestMountFsMeta(t *testing.T) {
+ 	parents := []string{"p0", "p1", "p2"}
+ 	for _, id := range parents {
+ 		require.NoError(t, os.MkdirAll(filepath.Join(root, "snapshots", id), 0755))
++		require.NoError(t, os.WriteFile(s.layerBlobPath(id), []byte("layer"), 0644))
+ 	}
+ 
+ 	writeMeta := func(t *testing.T, id string, contents []byte) {
+@@ -851,6 +853,29 @@ func TestMountsWithMergedFsMeta(t *testing.T) {
+ 	assert.Contains(t, overlay.Options, "lowerdir={{ overlay 0 2 }}")
+ }
+ 
++func TestMountsWithSignedParent(t *testing.T) {
++	s := &snapshotter{root: t.TempDir()}
++	for _, id := range []string{"plain", "signed"} {
++		require.NoError(t, os.MkdirAll(filepath.Dir(s.layerBlobPath(id)), 0755))
++	}
++	b, err := os.ReadFile("../../../internal/erofssigned/testdata/prism-native.erofs")
++	require.NoError(t, err)
++	require.NoError(t, os.WriteFile(s.layerBlobPath("signed"), b, 0644))
++	require.NoError(t, os.WriteFile(s.layerBlobPath("plain"), []byte("layer"), 0644))
++	require.NoError(t, os.WriteFile(s.fsMetaPath("plain"), []byte("merged"), 0644))
++	snap := storage.Snapshot{Kind: snapshots.KindView, ParentIDs: []string{"plain", "signed"}}
++
++	mounts, err := s.mounts(snap, snapshots.Info{})
++	require.NoError(t, err)
++	require.Len(t, mounts, 3)
++	require.Equal(t, s.layerBlobPath("plain"), mounts[0].Source)
++	require.Equal(t, mount.Mount{
++		Type: "erofs", Source: s.layerBlobPath("signed"),
++		Options: []string{"ro", "loop", erofssigned.MountOption},
++	}, mounts[1])
++	require.Contains(t, mounts[2].Options, "lowerdir={{ overlay 0 1 }}")
++}
++
+ // TestMountsWithMergedFsMetaOnTopParent covers the case where the merged
+ // fsmeta is valid for the topmost parent, so it is the only lower. Since
+ // overlayfs rejects a lowerdir with no upperdir, this collapses to a plain
+diff --git a/plugins/snapshots/erofs/plugin/plugin.go b/plugins/snapshots/erofs/plugin/plugin.go
+index cb297034d8..3862ea58d2 100644
+--- a/plugins/snapshots/erofs/plugin/plugin.go
++++ b/plugins/snapshots/erofs/plugin/plugin.go
+@@ -19,6 +19,7 @@ package plugin
+ import (
+ 	"errors"
+ 	"fmt"
++	"runtime"
+ 
+ 	"github.com/containerd/platforms"
+ 	"github.com/containerd/plugin"
+@@ -58,16 +59,17 @@ type Config struct {
+ 	DmverityMode string `toml:"dmverity_mode"`
+ }
+ 
+-// snapshotterPlatforms returns the platforms this snapshotter advertises: the
+-// default platform, plus the "erofs" OS feature platform (see the EROFS image
+-// layer format specification, https://github.com/erofs/erofs-image-spec) so
+-// that clients pulling with --snapshotter erofs prefer the native EROFS image
+-// variant when one is available in a multi-platform index.
+-func snapshotterPlatforms() []ocispec.Platform {
++// Advertise signed EROFS only when the snapshotter can mount it.
++func snapshotterPlatforms(dmverityMode string) []ocispec.Platform {
+ 	erofsPlatform := platforms.DefaultSpec()
+ 	result := []ocispec.Platform{erofsPlatform}
+ 	erofsPlatform.OSFeatures = []string{"erofs"}
+-	return append(result, erofsPlatform)
++	result = append(result, erofsPlatform)
++	if runtime.GOOS == "linux" && dmverityMode != "off" {
++		erofsPlatform.OSFeatures = []string{"erofs-signed"}
++		result = append(result, erofsPlatform)
++	}
++	return result
+ }
+ 
+ func init() {
+@@ -76,12 +78,11 @@ func init() {
+ 		ID:     "erofs",
+ 		Config: &Config{},
+ 		InitFn: func(ic *plugin.InitContext) (any, error) {
+-			ic.Meta.Platforms = append(ic.Meta.Platforms, snapshotterPlatforms()...)
+-
+ 			config, ok := ic.Config.(*Config)
+ 			if !ok {
+ 				return nil, errors.New("invalid erofs configuration")
+ 			}
++			ic.Meta.Platforms = append(ic.Meta.Platforms, snapshotterPlatforms(config.DmverityMode)...)
+ 
+ 			var opts []erofs.Opt
+ 			root := ic.Properties[plugins.PropertyRootDir]
+diff --git a/plugins/snapshots/erofs/plugin/plugin_test.go b/plugins/snapshots/erofs/plugin/plugin_test.go
+index 78d6876c2d..5c29943d6d 100644
+--- a/plugins/snapshots/erofs/plugin/plugin_test.go
++++ b/plugins/snapshots/erofs/plugin/plugin_test.go
+@@ -17,6 +17,7 @@
+ package plugin
+ 
+ import (
++	"runtime"
+ 	"testing"
+ 
+ 	"github.com/containerd/platforms"
+@@ -30,7 +31,7 @@ import (
+ // therefore match both plain default-platform images and converter-stamped
+ // native erofs images.
+ func TestSnapshotterPlatforms(t *testing.T) {
+-	matcher := platforms.Any(snapshotterPlatforms()...)
++	matcher := platforms.Any(snapshotterPlatforms("")...)
+ 
+ 	if p := platforms.DefaultSpec(); !matcher.Match(p) {
+ 		t.Errorf("advertised platforms do not match the default platform %s", platforms.FormatAll(p))
+@@ -43,4 +44,12 @@ func TestSnapshotterPlatforms(t *testing.T) {
+ 	if !matcher.Match(stamped) {
+ 		t.Errorf("advertised platforms do not match the erofs converter's stamped platform %s", platforms.FormatAll(stamped))
+ 	}
++
++	stamped.OSFeatures = []string{"erofs-signed"}
++	for _, mode := range []string{"", "auto", "on", "off"} {
++		got := platforms.Any(snapshotterPlatforms(mode)...).Match(stamped)
++		if want := runtime.GOOS == "linux" && mode != "off"; got != want {
++			t.Errorf("signed EROFS platform with dmverity_mode=%q: got %t, want %t", mode, got, want)
++		}
++	}
+ }
+diff --git a/vendor/github.com/containerd/go-dmverity/pkg/dm/dm_linux.go b/vendor/github.com/containerd/go-dmverity/pkg/dm/dm_linux.go
+index 87dd73c0b1..a07139c949 100644
+--- a/vendor/github.com/containerd/go-dmverity/pkg/dm/dm_linux.go
++++ b/vendor/github.com/containerd/go-dmverity/pkg/dm/dm_linux.go
+@@ -175,9 +175,17 @@ func makeBaseIoctl(name, uuid string, totalDataSize int) dmIoctl {
+ }
+ 
+ func (c *Control) CreateDevice(name string) (uint64, error) {
++	return c.CreateDeviceWithUUID(name, "")
++}
++
++// CreateDeviceWithUUID assigns the UUID in the same ioctl that creates the device.
++func (c *Control) CreateDeviceWithUUID(name, uuid string) (uint64, error) {
++	if len(uuid) >= DMUUIDLen {
++		return 0, fmt.Errorf("dm create %q: UUID too long", name)
++	}
+ 	buf := make([]byte, unsafe.Sizeof(dmIoctl{}))
+ 	io := (*dmIoctl)(unsafe.Pointer(&buf[0]))
+-	*io = makeBaseIoctl(name, "", len(buf))
++	*io = makeBaseIoctl(name, uuid, len(buf))
+ 	if err := c.rawIoctl(DMDevCreateCMD, unsafe.Pointer(io)); err != nil {
+ 		return 0, fmt.Errorf("dm create '%s': %w", name, err)
+ 	}
+@@ -194,6 +202,20 @@ func (c *Control) RemoveDevice(name string) error {
+ 	return nil
+ }
+ 
++// RemoveDeviceByUUID selects the device by UUID in the remove ioctl itself.
++func (c *Control) RemoveDeviceByUUID(uuid string) error {
++	if uuid == "" || len(uuid) >= DMUUIDLen {
++		return errors.New("dm remove: invalid UUID length")
++	}
++	buf := make([]byte, unsafe.Sizeof(dmIoctl{}))
++	io := (*dmIoctl)(unsafe.Pointer(&buf[0]))
++	*io = makeBaseIoctl("", uuid, len(buf))
++	if err := c.rawIoctl(DMDevRemoveCMD, unsafe.Pointer(io)); err != nil {
++		return fmt.Errorf("dm remove UUID %q: %w", uuid, err)
++	}
++	return nil
++}
++
+ func (c *Control) SuspendDevice(name string, suspend bool) error {
+ 	buf := make([]byte, unsafe.Sizeof(dmIoctl{}))
+ 	io := (*dmIoctl)(unsafe.Pointer(&buf[0]))

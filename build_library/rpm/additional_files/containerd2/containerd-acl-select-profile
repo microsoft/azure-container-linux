@@ -33,19 +33,25 @@ write_config() {
     } > "${temporary_merged_config}"
 }
 
-# Make sure containerd's supported features include dmverity referrer support by inspecting the default configuration for enable_dmverity_referrers.
-check_referrer_support() {
+# The merged config can contain keys that the installed binary does not implement.
+check_signed_erofs_support() {
     local defaults="$1"
-    if ! grep -Eq '^[[:space:]]*enable_dmverity_referrers[[:space:]]*=' <<< "${defaults}"; then
-        echo "WARNING: containerd does not support enable_dmverity_referrers" >&2
+    if ! awk '
+        { gsub(/\047/, "\""); sub(/^[[:space:]]+/, "") }
+        /^\[/ { section = $0 }
+        section == "[plugins.\"io.containerd.differ.v1.erofs\"]" &&
+            /^signed_dmverity_erofs[[:space:]]*=/ { found = 1 }
+        END { exit !found }
+    ' <<< "${defaults}"; then
+        echo "WARNING: containerd does not support signed_dmverity_erofs" >&2
         return 1
     fi
 }
 
-# Ensure CRI selects the EROFS snapshotter with referrer discovery and the EROFS differ.
+# Ensure CRI selects signed native EROFS on this architecture and still accepts unsigned images.
 check_erofs_settings() {
-    local config="$1"
-    awk '
+    local config="$1" host_arch="$2"
+    awk -v expected_platform="linux(+erofs-signed)/${host_arch}" '
         {
             gsub(/\047/, "\"")
             sub(/^[[:space:]]+/, "")
@@ -56,16 +62,20 @@ check_erofs_settings() {
             section = $0
         }
 
-        # Check if the EROFS snapshotter or differ is explicitly disabled in the configuration.
-        !section && /^disabled_plugins =/ && /"io\.containerd\.(snapshotter|differ)\.v1\.erofs"/ {
-            print "WARNING: the EROFS snapshotter or differ is explicitly disabled" > "/dev/stderr"
+        !section && /^disabled_plugins =/ &&
+            /"io\.containerd\.((snapshotter|differ|mount-handler)\.v1\.erofs|mount-manager\.v1\.bolt)"/ {
+            print "WARNING: a required EROFS plugin is explicitly disabled" > "/dev/stderr"
             config_conflict = 1
         }
 
-        # Required dmverity referrer and EROFS settings.
+        section == "[plugins.\"io.containerd.differ.v1.erofs\"]" &&
+            /^signed_dmverity_erofs =/ {
+                signed_enabled = ($0 == "signed_dmverity_erofs = true")
+            }
+
         section == "[plugins.\"io.containerd.snapshotter.v1.erofs\"]" &&
-            /^enable_dmverity_referrers =/ {
-                referrers_enabled = ($0 == "enable_dmverity_referrers = true")
+            /^dmverity_mode =/ {
+                dmverity_auto = ($0 == "dmverity_mode = \"auto\"")
             }
 
         section == "[plugins.\"io.containerd.cri.v1.images\"]" &&
@@ -78,14 +88,13 @@ check_erofs_settings() {
                 erofs_differ_selected = ($0 == "default = [\"erofs\", \"walking\"]")
             }
 
-        section == "[plugins.\"io.containerd.snapshotter.v1.erofs\"]" &&
-            $0 == "dmverity_mode = \"off\"" {
-                print "WARNING: dmverity_mode = off prevents signed EROFS snapshotter startup" > "/dev/stderr"
-                config_conflict = 1
-            }
+        section == "[plugins.\"io.containerd.cri.v1.images\".runtime_platforms.runc]" {
+            if (/^platform =/) platform_selected = ($0 == "platform = \"" expected_platform "\"")
+            if (/^snapshotter =/) runtime_snapshotter = ($0 == "snapshotter = \"erofs\"")
+        }
 
         END {
-            if (!referrers_enabled ||
+            if (!signed_enabled || !dmverity_auto || !platform_selected || !runtime_snapshotter ||
                 !erofs_snapshotter_selected ||
                 !erofs_differ_selected) {
                 print "WARNING: merged config does not retain the required EROFS settings." > "/dev/stderr"
@@ -96,58 +105,10 @@ check_erofs_settings() {
     ' <<< "${config}"
 }
 
-# A download concurrency value that deviates from containerd's default value configures the CRI
-# to use local pulls, bypassing the Transfer service path required for pulling referrers.
-check_download_compatibility() {
-    local config="$1" defaults="$2" default_downloads
-    if ! default_downloads="$(awk '
-        {
-            gsub(/\047/, "\"")
-            sub(/^[[:space:]]+/, "")
-            sub(/[[:space:]]+$/, "")
-        }
-        /^\[/ { section = $0 }
-        section == "[plugins.\"io.containerd.cri.v1.images\"]" &&
-            /^max_concurrent_downloads =/ && $3 ~ /^-?[0-9]+$/ {
-                value = $3
-                found = 1
-            }
-        END {
-            if (!found) exit 1
-            print value
-        }
-    ' <<< "${defaults}")"; then
-        echo "WARNING: cannot determine containerd's CRI download compatibility default" >&2
-        return 1
-    fi
-
-    # Check if the max_concurrent_downloads deviates from the default
-    awk -v default_downloads="${default_downloads}" '
-        {
-            gsub(/\047/, "\"")
-            sub(/^[[:space:]]+/, "")
-            sub(/[[:space:]]+$/, "")
-        }
-        /^\[/ { section = $0 }
-        section == "[plugins.\"io.containerd.cri.v1.images\"]" &&
-            /^max_concurrent_downloads =/ &&
-            $0 != "max_concurrent_downloads = " default_downloads {
-                print "WARNING: " $0 " prevents use of the Transfer service required by signed EROFS image pulls" > "/dev/stderr"
-                exit 1
-            }
-    ' <<< "${config}"
-}
-
 # If there is an entry for the transfer service's unpack_config, there must be a section setting both the EROFS snapshotter and differ.
 # Additionally, if platform checks are enabled (check_platform_supported), that entry must also match the host architecture.
 check_unpack_config() {
-    local config="$1" host_arch
-    host_arch="$(uname -m)" || return 1
-    case "${host_arch}" in
-        x86_64) host_arch=amd64 ;;
-        aarch64) host_arch=arm64 ;;
-    esac
-
+    local config="$1" host_arch="$2"
     awk -v host_arch="${host_arch}" '
         function check_entry() {
             if (in_unpack_entry && snapshotter && differ &&
@@ -180,7 +141,11 @@ check_unpack_config() {
             gsub(/"/, "", platform_arch)
         }
 
-        # If in an unpack_config entry, look for the snapshotter and differ settings
+        # A forced local pull does not consult the transfer entries.
+        section == "[plugins.\"io.containerd.cri.v1.images\"]" &&
+            $0 == "use_local_image_pull = true" { local_pull = 1 }
+
+        # If in an unpack_config entry, look for the snapshotter and differ settings.
         in_unpack_entry && /^snapshotter =/ {
             snapshotter = ($0 == "snapshotter = \"erofs\"")
         }
@@ -189,7 +154,7 @@ check_unpack_config() {
         }
         END {
             check_entry()
-            if (has_unpack_config && !valid_erofs_entry) {
+            if (!local_pull && has_unpack_config && !valid_erofs_entry) {
                 print "WARNING: explicit Transfer unpack_config has no compatible entry selecting both the erofs snapshotter and differ" > "/dev/stderr"
                 exit 1
             }
@@ -197,60 +162,32 @@ check_unpack_config() {
     ' <<< "${config}"
 }
 
-# These CRI options and legacy registry entries force local pulls, bypassing the Transfer service
-# required for referrer pulls. These options cannot be set when using the EROFS referrer profile.
-check_transfer_service_conflicts() {
-    local config="$1"
-    awk '
-        function referrer_config_conflict(setting) {
-            print "WARNING: " setting " prevents use of the Transfer service required by signed EROFS image pulls" > "/dev/stderr"
-            config_conflict = 1
-        }
-
-        {
-            gsub(/\047/, "\"")
-            sub(/^[[:space:]]+/, "")
-            sub(/[[:space:]]+$/, "")
-        }
-        /^\[/ { section = $0 }
-        section == "[plugins.\"io.containerd.cri.v1.images\"]" &&
-            ($0 == "use_local_image_pull = true" ||
-             $0 == "disable_snapshot_annotations = false" ||
-             $0 == "discard_unpacked_layers = true" ||
-             $0 == "image_pull_with_sync_fs = true") {
-                referrer_config_conflict($0)
-            }
-
-        # Entries in legacy registry tables force local pulls.
-        /^\[plugins\."io\.containerd\.cri\.v1\.images"\.registry\.(mirrors|configs|auths)\./ {
-            referrer_config_conflict($0)
-        }
-
-        END { if (config_conflict) exit 1 }
-    ' <<< "${config}"
-}
-
 # Run the 'containerd config dump' command to get the fully merged configuration of the base and EROFS profile.
 # The checks below ensure the merged config is valid and does not contain compatibility issues.
 validate_erofs_profile() {
-    local defaults merged
+    local defaults merged host_arch
+
+    host_arch="$(uname -m)" || return 1
+    case "${host_arch}" in
+        x86_64) host_arch=amd64 ;;
+        aarch64) host_arch=arm64 ;;
+        *) echo "WARNING: unsupported EROFS architecture '${host_arch}'" >&2; return 1 ;;
+    esac
 
     # Read the default config options to see what the containerd binary supports.
     if ! defaults="$(containerd config default)"; then
         echo "WARNING: cannot read the containerd default configuration" >&2
         return 1
     fi
-    check_referrer_support "${defaults}" || return 1
+    check_signed_erofs_support "${defaults}" || return 1
 
     if ! merged="$(containerd --config "${temporary_merged_config}" config dump)"; then
         echo "WARNING: cannot load the merged EROFS containerd configuration" >&2
         return 1
     fi
 
-    check_erofs_settings "${merged}" || return 1
-    check_download_compatibility "${merged}" "${defaults}" || return 1
-    check_transfer_service_conflicts "${merged}" || return 1
-    check_unpack_config "${merged}" || return 1
+    check_erofs_settings "${merged}" "${host_arch}" || return 1
+    check_unpack_config "${merged}" "${host_arch}" || return 1
 }
 
 mkdir -p "$(dirname "${final_config}")"
@@ -269,7 +206,7 @@ if ! validate_erofs_profile; then
     # If IPE is in audit mode, fall back to the base profile and continue with potential audit logs
     selected_profile="base"
     write_config base
-    echo "WARNING: selected the base containerd config without dmverity referrer support for IPE audit mode. The signed EROFS profile was not activated" >&2
+    echo "WARNING: selected the base containerd config for IPE audit mode. The signed EROFS profile was not activated" >&2
 fi
 
 mv -Tf "${temporary_merged_config}" "${final_config}"
