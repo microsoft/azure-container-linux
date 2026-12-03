@@ -128,6 +128,33 @@ The build system requires an extended Flatcar SDK container, which includes all 
 - When RPM/dnf5 tools need updates
 - If SDK container is corrupted
 
+#### SDK Distfile Fetch Failures
+
+SDK customization installs an HTTP(S)-only Portage fetch policy from
+[`sdk_lib/portage-fetch.conf`](../../sdk_lib/portage-fetch.conf). Transient HTTP
+errors, including 429 and 504, receive up to seven attempts with exponential
+backoff. Connections time out after 20 seconds, and transfers that stay below
+1 KiB/s for 60 seconds are retried. Downloads making progress have no fixed
+total-time limit. New retries must start within a 180-second window; an active
+transfer can finish beyond that window. Permanent errors such as 403 and 404
+fail immediately so Portage can try the next mirror.
+
+Partial downloads restart instead of appending. Portage still verifies the full
+file against its Manifest. Fetch diagnostics report the final HTTP status,
+remote IP, and redirect count alongside Portage's requested-URL log. Persistent
+504s require investigation of the source endpoint or egress gateway, not disabled
+checksum verification or network isolation.
+
+The SDK build runs loopback-only regression tests before updating packages.
+To run them manually inside the SDK (including its Portage Python module):
+
+```bash
+python3 sdk_lib/test_portage_fetch.py
+```
+
+The suite takes about three minutes: it checks actual retry backoff, stalled
+transfer recovery, and a progressing download that lasts longer than 60 seconds.
+
 ### Phase 2: Build Custom RPM Packages
 
 Build custom RPM packages using the Azure Linux toolkit:

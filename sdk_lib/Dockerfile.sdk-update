@@ -14,6 +14,10 @@ RUN echo 'export FEATURES="-sandbox -usersandbox -ipc-sandbox -network-sandbox -
 
 RUN chown sdk:sdk /mnt/host/source
 
+RUN printf '\n' >> /etc/portage/make.conf.user && \
+    cat /mnt/host/source/src/scripts/sdk_lib/portage-fetch.conf >> /etc/portage/make.conf.user
+RUN /usr/bin/python3 /mnt/host/source/src/scripts/sdk_lib/test_portage_fetch.py
+
 # Regenerate manifest for sdk-depends to pick up the new r58 revision with RPM/DNF5 and UKI tools
 # Use the actual source location since /var/lib/portage/repos/coreos-overlay doesn't exist yet
 RUN sudo bash -c 'cd /mnt/host/source/src/third_party/coreos-overlay/coreos-devel/sdk-depends && for ebuild in *.ebuild; do ebuild "$ebuild" manifest; done'
