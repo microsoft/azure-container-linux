@@ -18,7 +18,7 @@ from portage.util import getconfig, varexpand
 
 ROOT = Path(__file__).resolve().parents[1]
 POLICY = ROOT / "sdk_lib" / "portage-fetch.conf"
-PAYLOAD = b"Manifest-verified SDK distfile\n"
+PAYLOAD = b"Manifest-verified SDK distfile\n".ljust(4096, b"\n") * 66
 DIGESTS = {
     "size": len(PAYLOAD),
     "SHA512": hashlib.sha512(PAYLOAD).hexdigest(),
@@ -44,6 +44,16 @@ class DistfileHandler(BaseHTTPRequestHandler):
         for name, value in self.server.response_headers.items():
             self.send_header(name, value)
         self.end_headers()
+        if self.path == "/stall-once" and index == 0:
+            self.server.release_stall.wait(90)
+            return
+        if self.path == "/stream":
+            for offset in range(0, len(payload), 4096):
+                self.wfile.write(payload[offset : offset + 4096])
+                self.wfile.flush()
+                if offset + 4096 < len(payload):
+                    time.sleep(1)
+            return
         self.wfile.write(payload)
 
     def log_message(self, format, *args):
@@ -72,6 +82,8 @@ class PortageFetchTests(unittest.TestCase):
         self.server.responses = [200]
         self.server.response_headers = {}
         self.server.payload = PAYLOAD
+        self.server.release_stall = threading.Event()
+        self.addCleanup(self.server.release_stall.set)
         user_config = self.directory / "make.conf.user"
         user_config.write_text("EXISTING_SETTING=retained\n" + POLICY.read_text())
         config = self.directory / "make.conf"
@@ -111,18 +123,19 @@ class PortageFetchTests(unittest.TestCase):
         self.assertTrue(valid, reason)
         self.assertEqual(self.target.read_bytes(), PAYLOAD)
 
-    def test_policy_is_http_only_and_bounded(self):
+    def test_policy_is_http_only_with_bounded_retries_and_stall_detection(self):
         self.assertEqual(self.settings["FETCHCOMMAND"], "/unchanged-default-fetcher")
         self.assertEqual(self.settings["RESUMECOMMAND"], "/unchanged-default-resumer")
         command = self.command()
         for option, expected in (
             ("--connect-timeout", "20"),
-            ("--max-time", "60"),
+            ("--speed-limit", "1024"),
+            ("--speed-time", "60"),
             ("--retry", "6"),
             ("--retry-max-time", "180"),
         ):
             self.assertEqual(command[command.index(option) + 1], expected)
-        for option in ("--retry-all-errors", "--insecure", "-k"):
+        for option in ("--max-time", "--retry-all-errors", "--insecure", "-k"):
             self.assertNotIn(option, command)
         for variable in (
             "FETCHCOMMAND_HTTP",
@@ -164,6 +177,23 @@ class PortageFetchTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 22, result.stderr)
                 self.assertEqual(len(self.server.requests), 1)
                 self.assertIn(f"HTTP {status}; remote 127.0.0.1", result.stderr)
+
+    def test_progressing_download_can_take_longer_than_sixty_seconds(self):
+        start = time.monotonic()
+        result = self.fetch(path="/stream", timeout=100)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertGreaterEqual(time.monotonic() - start, 60)
+        self.assertEqual(len(self.server.requests), 1)
+        self.assert_verified()
+
+    def test_stalled_transfer_is_retried(self):
+        self.server.responses = [200, 200]
+        start = time.monotonic()
+        result = self.fetch(path="/stall-once", timeout=100)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertGreaterEqual(time.monotonic() - start, 60)
+        self.assertEqual(len(self.server.requests), 2)
+        self.assert_verified()
 
     def test_persistent_504_exhausts_seven_attempts_with_backoff(self):
         self.server.responses = [504]

@@ -133,10 +133,11 @@ The build system requires an extended Flatcar SDK container, which includes all 
 SDK customization installs an HTTP(S)-only Portage fetch policy from
 [`sdk_lib/portage-fetch.conf`](../../sdk_lib/portage-fetch.conf). Transient HTTP
 errors, including 429 and 504, receive up to seven attempts with exponential
-backoff. Each transfer has a 20-second connection timeout and a 60-second total
-timeout. The retry window is 180 seconds; a final transfer can finish up to
-60 seconds beyond that window. Permanent errors such as 403 and 404 fail
-immediately so Portage can try the next mirror.
+backoff. Connections time out after 20 seconds, and transfers that stay below
+1 KiB/s for 60 seconds are retried. Downloads making progress have no fixed
+total-time limit. New retries must start within a 180-second window; an active
+transfer can finish beyond that window. Permanent errors such as 403 and 404
+fail immediately so Portage can try the next mirror.
 
 Partial downloads restart instead of appending. Portage still verifies the full
 file against its Manifest. Fetch diagnostics report the final HTTP status,
@@ -151,7 +152,8 @@ To run them manually inside the SDK (including its Portage Python module):
 python3 sdk_lib/test_portage_fetch.py
 ```
 
-The exhaustion test checks the actual retry backoff and takes about one minute.
+The suite takes about three minutes: it checks actual retry backoff, stalled
+transfer recovery, and a progressing download that lasts longer than 60 seconds.
 
 ### Phase 2: Build Custom RPM Packages
 
