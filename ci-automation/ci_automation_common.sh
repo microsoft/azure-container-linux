@@ -194,10 +194,46 @@ function docker_commit_to_buildcache() {
 }
 # --
 
-function docker_image_from_buildcache() {
+# 100 means the requested artifact does not exist (HTTP 404). Keep curl's
+# status for transport errors so a failed transfer is not mistaken for a miss.
+function download_buildcache_file() {
+    local url=$1 output=$2 deadline=$3
+    local attempt remaining http rc
+    for attempt in 1 2 3; do
+        remaining=$((deadline - SECONDS))
+        if (( remaining <= 0 )); then
+            echo "Download time budget exhausted: ${url}" >&2
+            return 28
+        fi
+        (( remaining <= 1800 )) || remaining=1800
+        rm -f -- "${output}" || return 1
+        echo "Downloading ${url} (attempt ${attempt}/3)" >&2
+        if http=$(curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+                --connect-timeout 20 --max-time "${remaining}" --output "${output}" \
+                --write-out '%{http_code}' "${url}"); then
+            return 0
+        else
+            rc=$?
+        fi
+        case "${rc}:${http}" in
+            22:404) return 100 ;;
+            22:408|22:429|22:5??|5:*|6:*|7:*|16:*|18:*|28:*|52:*|55:*|56:*|92:*) ;;
+            *) return "${rc}" ;;
+        esac
+        if (( attempt < 3 && SECONDS + 2 * attempt < deadline )); then
+            sleep "$((2 * attempt))" || return 1
+        else
+            return "${rc}"
+        fi
+    done
+}
+
+function docker_image_from_buildcache() (
+    set -o pipefail
     local name="$1"
     local version="$2"
     local compr="${3:-zst}"
+    local deadline="${4:-$((SECONDS + 2700))}"
     local tgz="${name}-${version}.tar.${compr}"
     local id_file="${name}-${version}.id"
     local id_file_url="https://${BUILDCACHE_SERVER}/containers/${version}/${id_file}"
@@ -215,10 +251,10 @@ function docker_image_from_buildcache() {
         image_id=$($docker image inspect "${local_image}" | jq -r '.[].Id' | sed 's/^sha256://')
         local remote_id=""
         remote_id=$(curl --fail --silent --show-error --location --retry-delay 1 \
-                    --retry 60 --retry-connrefused --retry-max-time 60 --connect-timeout 20 \
+                    --retry 60 --retry-connrefused --retry-max-time 60 --connect-timeout 20 --max-time 20 \
                     "${id_file_url}" \
                     || curl --fail --silent --show-error --location --retry-delay 1 \
-                    --retry 60 --retry-connrefused --retry-max-time 60 --connect-timeout 20 \
+                    --retry 60 --retry-connrefused --retry-max-time 60 --connect-timeout 20 --max-time 20 \
                     "${id_file_url_release}" \
                     || echo "not found")
         if [ "${image_id}" = "${remote_id}" ]; then
@@ -229,21 +265,49 @@ function docker_image_from_buildcache() {
     fi
 
     # First try bincache then release to allow a bincache overwrite
-    local url="https://${BUILDCACHE_SERVER}/containers/${version}/${tgz}"
+    local url_cache="https://${BUILDCACHE_SERVER}/containers/${version}/${tgz}"
     local url_release="https://mirror.release.flatcar-linux.net/containers/${version}/${tgz}"
 
-    curl --fail --silent --show-error --location --retry-delay 1 --retry 60 \
-        --retry-connrefused --retry-max-time 60 --connect-timeout 20 \
-        --remote-name "${url}" \
-        || curl --fail --silent --show-error --location --retry-delay 1 --retry 60 \
-        --retry-connrefused --retry-max-time 60 --connect-timeout 20 \
-        --remote-name "${url_release}"
+    # Keep multi-GB downloads on the build volume, not in /tmp.
+    local tmp url rc=100 checksum
+    tmp=$(mktemp -d ./.buildcache.XXXXXXXX) || return 1
+    trap 'rm -f -- "${tmp}/archive" "${tmp}/digests"; rmdir -- "${tmp}"' EXIT
+    for url in "${url_cache}" "${url_release}"; do
+        if download_buildcache_file "${url}" "${tmp}/archive" "${deadline}"; then
+            rc=0
+            break
+        else
+            # A missing mirror copy must not hide a transport error at the cache.
+            local download_rc=$?
+            (( download_rc == 100 )) || rc=${download_rc}
+        fi
+    done
+    (( rc == 0 )) || return "${rc}"
 
-    # zstd can handle zlib as well :)
-    zstd -d -c ${tgz} | $docker load
-
-    rm "${tgz}"
-}
+    # Use the digest from the same HTTPS source as the archive. Never take
+    # paths or weak hashes from the manifest and pass them to sha512sum -c.
+    download_buildcache_file "${url}.DIGESTS" "${tmp}/digests" "${deadline}" || {
+        rc=$?
+        echo "Cannot verify ${url}: failed to fetch SHA512 manifest" >&2
+        (( rc != 100 )) || rc=1
+        return "${rc}"
+    }
+    checksum=$(awk -v file="${tgz}" 'NF == 2 && $2 == file && length($1) == 128 {print $1}' "${tmp}/digests") || return 1
+    if [[ ! ${checksum} =~ ^[[:xdigit:]]{128}$ ]]; then
+        echo "Missing or ambiguous SHA512 digest for ${tgz}" >&2
+        return 1
+    fi
+    printf '%s  %s\n' "${checksum}" "${tmp}/archive" | sha512sum --check --status || {
+        echo "SHA512 mismatch for ${url}" >&2
+        return 1
+    }
+    zstd -tq -- "${tmp}/archive" || return $?
+    zstd -dc -- "${tmp}/archive" | $docker load || return $?
+    if ! image_exists_locally "${name}" "${version}" && ! image_exists_locally "${CONTAINER_REGISTRY}/${name}" "${version}"; then
+        echo "Archive ${url} did not provide the expected image ${name}:${version}" >&2
+        return 1
+    fi
+)
 # --
 
 function docker_image_from_registry_or_buildcache() {
@@ -255,8 +319,11 @@ function docker_image_from_registry_or_buildcache() {
     fi
 
     echo "Falling back to tar ball download..." >&2
-    docker_image_from_buildcache "${image}" "${version}" zst || \
-        docker_image_from_buildcache "${image}" "${version}" gz
+    local rc deadline=$((SECONDS + 2700))
+    docker_image_from_buildcache "${image}" "${version}" zst "${deadline}" && return 0
+    rc=$?
+    (( rc == 100 )) || return "${rc}"
+    docker_image_from_buildcache "${image}" "${version}" gz "${deadline}"
 }
 # --
 
