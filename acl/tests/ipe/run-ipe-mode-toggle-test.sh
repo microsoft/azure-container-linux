@@ -183,10 +183,24 @@ run_audit_fallback_validation() (
 
     ssh_cmd "sudo bash -s -- '${config}' '${dropin}'" <<'EOF' || return
 set -euo pipefail
+# Local image pulls are supported by the native profile. Disable a required
+# differ in the temporary base to make native selection incompatible.
 /usr/bin/containerd --config /usr/share/containerd/config.toml config dump |
-    sed -e '/^imports = /d' \
-        -e 's/^\([[:space:]]*use_local_image_pull = \)false$/\1true/' > "$1"
-grep -Eq '^[[:space:]]*use_local_image_pull = true$' "$1"
+    awk -v plugin='"io.containerd.differ.v1.erofs"' '
+        /^\[/ { section = 1 }
+        !section && /^imports = / { next }
+        !section && /^disabled_plugins = \[.*\]$/ {
+            sub(/\]$/, ($0 ~ /\[\]$/ ? "" : ", ") plugin "]")
+            found = 1
+        }
+        { print }
+        END {
+            if (!found) {
+                print "Could not set disabled_plugins in the containerd test base" > "/dev/stderr"
+                exit 1
+            }
+        }
+    ' > "$1"
 printf '[Service]\nEnvironment=CONTAINERD_CONFIG=%s\n' "$1" > "$2"
 systemctl daemon-reload
 systemctl restart containerd
