@@ -1,0 +1,23 @@
+diff --git a/pkg/shim/shim_test.go b/pkg/shim/shim_test.go
+--- a/pkg/shim/shim_test.go
++++ b/pkg/shim/shim_test.go
+@@ -36,12 +36,15 @@ func TestRuntimeWithEmptyMaxEnvProcs(t *testing.T) {
+ }
+ 
+ func TestRuntimeWithNonEmptyMaxEnvProcs(t *testing.T) {
+-	t.Setenv("GOMAXPROCS", "not_empty")
++	const configured = 3
++	old := runtime.GOMAXPROCS(configured)
++	defer runtime.GOMAXPROCS(old)
++
++	t.Setenv("GOMAXPROCS", "3")
+ 	setRuntime()
+-	var oldGoMaxProcs2 = runtime.GOMAXPROCS(0)
+-	if oldGoMaxProcs2 != runtime.NumCPU() {
+-		t.Fatal("the max number CPU should be equal to available CPUs")
++	if got := runtime.GOMAXPROCS(0); got != configured {
++		t.Fatalf("GOMAXPROCS = %d, want the configured value %d", got, configured)
+ 	}
+ }
+ 
+ func TestShimOptWithValue(t *testing.T) {

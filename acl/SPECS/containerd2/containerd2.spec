@@ -2,7 +2,7 @@
 %define upstream_name containerd
 %define pmc_base_version 2.3.7
 %define pmc_base_release 1
-# Exact vendored source tree reconstructed in %prep from the upstream tarball.
+# Vendored runtime source reconstructed in %prep from the upstream tarball.
 %define commit_hash e59985ec9caa34b9a25163105ecf75dbf0fda9d3
 
 Summary: Industry-standard container runtime
@@ -40,14 +40,18 @@ Patch13: CVE-2026-116591.patch
 Patch14: cri-runtime-platform-pull.patch
 Patch15: cri-resolved-image-config.patch
 Patch16: erofs-native-signed-dmverity.patch
+Patch17: fix-shim-gomaxprocs-test.patch
 
 %{?systemd_requires}
 
 # Temporarily stay on Go 1.26 until the Go 1.27 ML-KEM backend is fixed.
-BuildRequires: (golang < 1.27 with golang >= 1.26.7)
+BuildRequires: (golang < 1.27 with golang >= 1.26.8)
 BuildRequires: go-md2man
 BuildRequires: make
 BuildRequires: systemd-rpm-macros
+# Test helpers for fsview and the image verifier.
+BuildRequires: erofs-utils
+BuildRequires: procps-ng
 
 Requires: runc >= 1.2.2
 
@@ -124,6 +128,7 @@ fi
 * Thu Dec 03 2026 Dallas Delaney <dadelan@microsoft.com> - 2.3.7-4
 - Complete the Azure Linux 2.3.7-2 development patch baseline
 - Backport CRI runtime-platform selection and replace referrer discovery with native signed EROFS
+- Declare RPM test tools and make the shim test independent of the builder's CPU quota
 
 * Fri Nov 13 2026 Dallas Delaney <dadelan@microsoft.com> - 2.3.7-3
 - Select the newest dm-verity referrer and tolerate malformed optional metadata
