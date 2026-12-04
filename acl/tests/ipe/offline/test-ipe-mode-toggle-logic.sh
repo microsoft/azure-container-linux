@@ -514,6 +514,7 @@ test_audit_phase_logging() (
 
 test_audit_fallback_restores_containerd() (
     local test_dir expected actual setup_status restore_status output
+    local disabled_plugins expected_plugins local_pull
     test_dir="$(mktemp -d)"
     trap 'rm -rf "${test_dir}"' EXIT
     get_ipe_mode() { echo audit; }
@@ -557,6 +558,31 @@ test_audit_fallback_restores_containerd() (
                 [[ "${output}" != *'IPE containerd fallback cleanup: PASS'* ]]
             fi
         done
+    done
+
+    # Execute just the guest config preparation, without touching host services.
+    awk '
+        /^systemctl daemon-reload$/ { found = 1; exit }
+        { sub(/^\/usr\/bin\/containerd /, "mock_containerd "); print }
+        END { exit !found }
+    ' "${test_dir}/setup" > "${test_dir}/prepare"
+    mock_containerd() {
+        [[ "$*" == "--config /usr/share/containerd/config.toml config dump" ]] || return 1
+        printf 'version = 4\nimports = [%s]\ndisabled_plugins = [%s]\n' "'old.toml'" "${disabled_plugins}"
+        printf '\n[plugins."io.containerd.cri.v1.images"]\n  use_local_image_pull = %s\n' "${local_pull}"
+    }
+    for local_pull in false true; do
+        disabled_plugins=""
+        if [[ "${local_pull}" == true ]]; then
+            disabled_plugins="'io.containerd.tracing.processor.v1.otlp'"
+        fi
+        expected_plugins="${disabled_plugins:+${disabled_plugins}, }\"io.containerd.differ.v1.erofs\""
+        (
+            set -- "${test_dir}/config" "${test_dir}/dropin"
+            source "${test_dir}/prepare"
+        )
+        diff -u <(printf 'version = 4\ndisabled_plugins = [%s]\n\n[plugins."io.containerd.cri.v1.images"]\n  use_local_image_pull = %s\n' \
+            "${expected_plugins}" "${local_pull}") "${test_dir}/config"
     done
 )
 
