@@ -1,0 +1,24 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+#
+# Applies only to RPMs added by containerd, not packages inherited from its base.
+
+["containerd2"]
+decision = "keep"
+reason = "Production container runtime."
+
+["containerd2-acl"]
+decision = "keep"
+reason = "ACL-specific containerd configuration."
+
+["runc"]
+decision = "keep"
+reason = "OCI runtime required by containerd."
+
+["erofs-utils"]
+decision = "keep"
+reason = "EROFS image utilities explicitly selected for the container runtime's EROFS snapshotter."
+
+["xxhash-libs"]
+decision = "keep"
+reason = "Shared hashing library required by erofs-utils."

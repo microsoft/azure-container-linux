@@ -812,6 +812,18 @@ def parse_matches(output: str, installed_nvras: set[str], package_manager: str =
     return matched_nvras
 
 
+def sysext_base_package_names(inventory: str) -> set[str]:
+    names: set[str] = set()
+    for line in inventory.splitlines():
+        match = re.fullmatch(r"([A-Za-z0-9_][A-Za-z0-9+_.-]*)-[^-\s]+-[^-\s]+\.(x86_64|aarch64|noarch)", line)
+        if match is None:
+            raise InventoryError(f"Malformed sysext base package identity: {line!r}")
+        names.add(match[1])
+    if not names:
+        raise InventoryError("Sysext base package inventory is empty")
+    return names
+
+
 def removal_dependents(output: str, target: str, installed_nvras: set[str]) -> set[str]:
     """Return the complete tdnf removal set, including transitive dependents."""
     plan = as_object(json.loads(output))
@@ -1543,6 +1555,8 @@ def warn_unclassified(
     packages: Sequence[Package],
     decisions_by_pkgname: dict[str, Decision],
     remaining_dependents_by_nvra: dict[str, set[str]],
+    *,
+    excluded_pkgnames: set[str] | None = None,
 ) -> None:
     """Warn for undecided top-level packages, including dependency cycles."""
     pkgnames_by_nvra = {package.nvra: package.name for package in packages}
@@ -1551,6 +1565,7 @@ def warn_unclassified(
         undecided = sorted(
             nvra for nvra in group
             if pkgnames_by_nvra[nvra] not in decisions_by_pkgname
+            and (excluded_pkgnames is None or pkgnames_by_nvra[nvra] not in excluded_pkgnames)
         )
         if not undecided:
             continue
@@ -1659,6 +1674,7 @@ def collect_current_inventory(
     decisions_by_pkgname: dict[str, Decision],
     *,
     require_all_policy_packages: bool,
+    sysext_base_inventory: str | None = None,
 ) -> tuple[list[Package], dict[str, set[str]], str, dict[str, object]]:
     print(f"Querying current ACL image at {root}...", flush=True)
 
@@ -1671,6 +1687,10 @@ def collect_current_inventory(
             package_manager_executable=tdnf,
             package_manager=package_manager,
         )
+
+        if sysext_base_inventory is not None:
+            # Reject missing/replaced base packages before testing any removal.
+            parse_matches(sysext_base_inventory, {package.nvra for package in packages})
 
         validate_package_presence(decisions_by_pkgname, packages, require_all_policy_packages=require_all_policy_packages)
 
@@ -1820,6 +1840,11 @@ def main(argv: list[str] | None = None) -> None:
         help="directory for temporary collection data and cached inventories",
     )
     parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument(
+        "--sysext-base-packages-file",
+        type=Path,
+        help="pre-install rpm_query_packages inventory; protect inherited packages and report only sysext additions",
+    )
 
     parser.add_argument(
         "--build-hook",
@@ -1872,6 +1897,9 @@ def main(argv: list[str] | None = None) -> None:
 
     args = parser.parse_args(argv)
 
+    if args.sysext_base_packages_file is not None and args.root_dir is None:
+        parser.error("--sysext-base-packages-file requires --root-dir")
+
     if args.build_id is None and args.acl_template:
         parser.error("--acl-template requires a numeric --build-id")
 
@@ -1904,8 +1932,20 @@ def main(argv: list[str] | None = None) -> None:
     reasons_by_pkgname: dict[str, str] = {}
 
     decision_files: list[Path] = args.package_decisions_file
+    sysext_base_inventory: str | None = None
+    base_pkgnames: set[str] = set()
     try:
         decisions_by_pkgname, reasons_by_pkgname = load_decision_files(decision_files)
+        if args.sysext_base_packages_file is not None:
+            sysext_base_inventory = args.sysext_base_packages_file.read_text(encoding="utf-8")
+            base_pkgnames = sysext_base_package_names(sysext_base_inventory)
+            inherited_decisions = sorted(base_pkgnames & decisions_by_pkgname.keys())
+            for name in inherited_decisions:
+                del decisions_by_pkgname[name]
+                del reasons_by_pkgname[name]
+            if inherited_decisions:
+                print("Protecting inherited base policy entries: " + ", ".join(inherited_decisions), flush=True)
+
         if not args.build_hook:
             # When used as a build hook, this script reports before image finalization uninstalls azurelinux-repos*.
             # Otherwise, this script reads finished images or build artifacts that no longer contain them.
@@ -1949,6 +1989,7 @@ def main(argv: list[str] | None = None) -> None:
                     package_manager,
                     decisions_by_pkgname,
                     require_all_policy_packages=args.build_hook,
+                    sysext_base_inventory=sysext_base_inventory,
                 )
             else:
                 assert args.build_id is not None
@@ -1970,6 +2011,16 @@ def main(argv: list[str] | None = None) -> None:
 
             remaining_dependents_by_nvra = report_dependents(packages, dependents_by_nvra, decisions_by_pkgname)
 
+            reported_packages = [package for package in packages if package.name not in base_pkgnames]
+            reported_nvras = {package.nvra for package in reported_packages}
+            if args.sysext_base_packages_file is not None:
+                assert sysext_base_inventory is not None
+                provenance["sysext_base"] = {
+                    "path": str(args.sysext_base_packages_file.resolve()),
+                    "sha256": hashlib.sha256(sysext_base_inventory.encode("utf-8")).hexdigest(),
+                    "protected_package_names": sorted(base_pkgnames),
+                }
+
             provenance["decision_files"] = [str(path.resolve()) for path in decision_files]
             provenance["decisions"] = {name: decision.value for name, decision in sorted(decisions_by_pkgname.items())}
 
@@ -1982,24 +2033,23 @@ def main(argv: list[str] | None = None) -> None:
                 reasons_by_pkgname,
                 remaining_dependents_by_nvra,
             )
+            report_rows = [row for row in report_rows if row[0] in reported_nvras]
 
             csv_path = output / "package-decisions.csv"
             write_csv(csv_path, report_rows)
-            print(f"Wrote {csv_path} ({len(packages)} packages)")
+            print(f"Wrote {csv_path} ({len(reported_packages)} packages)")
 
             markdown_path = output / "package-decisions.md"
             write_markdown(markdown_path, image_title, report_rows)
             print(f"Wrote {markdown_path}")
 
             removal_path = output / "packages-selected-for-removal.txt"
-            write_removal_list(removal_path, packages, decisions_by_pkgname)
+            write_removal_list(removal_path, reported_packages, decisions_by_pkgname)
             print(f"Wrote {removal_path}")
 
-            total_size = sum(package.size for package in packages)
-            kept_size = sum(
-                package.size for package in packages
-                if decisions_by_pkgname.get(package.name, Decision.KEEP) == Decision.KEEP
-            )
+            total_size = sum(package.size for package in reported_packages)
+            kept_size = sum(package.size for package in reported_packages
+                            if decisions_by_pkgname.get(package.name, Decision.KEEP) == Decision.KEEP)
             saved_size = total_size - kept_size
             savings_percent = saved_size / total_size * 100 if total_size else 0.0
 
@@ -2010,7 +2060,8 @@ def main(argv: list[str] | None = None) -> None:
             provenance_filename = "package-decisions-provenance.json"
             (output / provenance_filename).write_text(json.dumps(provenance, indent=2) + "\n", encoding="utf-8")
 
-            warn_unclassified(packages, decisions_by_pkgname, remaining_dependents_by_nvra)
+            warn_unclassified(packages, decisions_by_pkgname, remaining_dependents_by_nvra,
+                              excluded_pkgnames=base_pkgnames)
     except (InventoryError, OSError, subprocess.SubprocessError, sqlite3.Error,
             KeyError, json.JSONDecodeError) as error:
         parser.exit(1, f"Error: {error}\n")
