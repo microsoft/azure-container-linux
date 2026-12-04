@@ -1,28 +1,47 @@
 Native signed dm-verity EROFS (no referrer discovery).
 
-Source: https://github.com/dallasd1/containerd/tree/30ceb4e356c26fbdab480b73ecfb6d775f99a0dd
+Source: https://github.com/dallasd1/containerd/tree/e59985ec9caa34b9a25163105ecf75dbf0fda9d3
 
-Delta: f786f4916f458816c7c39b8671688a3e92f714a7..30ceb4e356c26fbdab480b73ecfb6d775f99a0dd
+Delta: b7d57e4999b80acc93a56e92b7604047d50422c9..e59985ec9caa34b9a25163105ecf75dbf0fda9d3
 
 The binary test fixture is supplied separately as Source3 for GNU patch.
 
 diff --git a/docs/snapshotters/dmverity-signed.md b/docs/snapshotters/dmverity-signed.md
 new file mode 100644
-index 0000000000..f78c2e77df
+index 0000000000000000000000000000000000000000..8f8dca2ae7cf968321b0bca3fcc2881c4fe18ba8
 --- /dev/null
 +++ b/docs/snapshotters/dmverity-signed.md
-@@ -0,0 +1,118 @@
+@@ -0,0 +1,148 @@
 +# Signed dm-verity EROFS
 +
-+Signed EROFS layers use the `application/vnd.erofs.layer.v1+dmverity` media
-+type. To prefer a signed child of a mixed OCI index, configure the `erofs`
-+snapshotter and a runtime platform such as `linux(+erofs-signed)/amd64`.
-+The signed child advertises `erofs-signed` in `os.features`. If the index only
-+has an ordinary `linux/amd64` child, containerd still selects that child.
++Containerd uses its existing CRI runtime-handler platform settings and OCI
++`os.features` to select signed EROFS images. A Kubernetes RuntimeClass can
++select a handler configured for `linux(+erofs-signed)/amd64` and the `erofs`
++snapshotter.
 +
++The image publisher adds a signed child to the OCI index without changing the
++original tar image. The updated index gets a new digest, but nodes can still
++pull from the same tag:
++
++```text
++Before: ordinary OCI index
++  image:tag --> original index --> tar image (linux/amd64)
++
++After: mixed OCI index
++  image:tag --> new index
++                |-- unchanged tar image (linux/amd64)
++                |   selected by ordinary runtimes
++                `-- signed EROFS image (os.features: erofs-signed)
++                    preferred by the configured EROFS handler
++```
++
++The feature is a preference: if there is no matching signed image,
++containerd can select the ordinary image.
++
++Signed layers use the `application/vnd.erofs.layer.v1+dmverity` media type.
 +The format contains an uncompressed EROFS image padded to 4 KiB, a SHA-256
 +dm-verity superblock and hash tree, a detached DER PKCS#7 signature of the 64
-+lowercase ASCII hex characters of the root hash (no newline), and a 68-byte
++lowercase ASCII hex characters of the root hash, and a 68-byte
 +`EROFSVS1` footer. Before mounting, containerd checks that dm-verity covers
 +the whole padded filesystem and reads its EROFS superblock through the
 +verified mapper.
@@ -30,17 +49,20 @@ index 0000000000..f78c2e77df
 +## Layer byte layout
 +
 +```text
-+0                  D                          H           S             F           EOF
-+| EROFS + padding  | dm-verity superblock blk | hash tree | PKCS#7 DER  | footer    |
++0                  D                            H           S            F        EOF
++| EROFS + padding  | dm-verity superblock block | hash tree | PKCS#7 DER | footer |
 +```
 +
-+Offsets are relative to the start of the blob. `D` is `HashOffset`, the end of
-+the padded EROFS data and the start of the dm-verity superblock. `B` is the
-+dm-verity hash block size; the hash tree starts at `H = D+B`. `S` is
-+`SignatureOffset`, and `F` is the footer offset.
-+The `.signed` marker is a separate local file, not part of this blob.
++Offsets are relative to the start of the blob:
 +
-+The 68-byte footer starts at `F`. Integer fields are little-endian:
++- `D` (`HashOffset`): start of the dm-verity superblock, immediately after the
++  padded EROFS data.
++- `H`: start of the hash tree, one dm-verity hash block after `D`.
++- `S` (`SignatureOffset`): start of the detached PKCS#7 signature.
++- `F`: start of the 68-byte footer (`EOF - 68`).
++- `EOF`: end of the blob. The local `.signed` marker is not part of the blob.
++
++Footer integers are little-endian:
 +
 +| Bytes within footer | Field |
 +|---|---|
@@ -66,8 +88,7 @@ index 0000000000..f78c2e77df
 +enabled. If using the generic diff service, order `erofs` before `walking` in
 +`[plugins."io.containerd.service.v1.diff-service"]`. To prefer the signed child
 +of a mixed index, use the existing CRI runtime-platform setting in the active
-+containerd config. On ACL, put it in the EROFS profile imported at boot, not
-+in the generated config. For an amd64 node using the `runc` handler:
++containerd config.
 +
 +```toml
 +[plugins."io.containerd.cri.v1.images".runtime_platforms.runc]
@@ -81,57 +102,66 @@ index 0000000000..f78c2e77df
 +| Layer | `dmverity_mode = "off"` | `dmverity_mode = "auto"` | `dmverity_mode = "on"` |
 +|---|---|---|---|
 +| Upstream unsigned native EROFS or tar-derived EROFS | Normal unsigned path | Use `.dmverity` sidecar if present | `.dmverity` sidecar is required |
-+| Signed native v1 (ingestion opted in) | Reject at snapshot commit/mount | Signature-required mapping on activation | Same signature-required mapping |
++| Signed native v1 (ingestion opted in) | Reject at mount | Signature-required mapping on activation | Same signature-required mapping |
 +
-+Pull and commit check the descriptor and layer layout, not signature encoding
-+or signer trust. The kernel checks the signature at mapper activation. This
-+needs a Linux EROFS driver, loop and device-mapper support (including
++## Unpack and mount verification
++
++**At unpack:** The differ checks the descriptor's size and digest and validates
++the layer layout. It does not check signature encoding or signer trust.
++
++**At mount:** The handler creates a fresh read-only dm-verity mapper with
++`root_hash_sig_key_desc`. The kernel verifies the signature when activating the
++mapper. Before mounting, the handler confirms the mapper's identity and reads
++the EROFS superblock through it. Missing kernel support, a rejected signature,
++or a block verification error stops the mount.
++
++**Kernel requirements:** Linux EROFS, loop and device-mapper support (including
 +`CONFIG_DM_VERITY_VERIFY_ROOTHASH_SIG`), device nodes, a usable thread keyring,
-+and a signer trusted by the kernel's configured dm-verity verification keyring.
-+The handler uses one fresh read-only mapper per backing mount with
-+`root_hash_sig_key_desc`; it checks the mapper identity and reads the superblock
-+through that mapper before mounting. Missing kernel support and block
-+verification failures stop the mount. Signature rejections also stop the
-+mount unless the ACL audit fallback applies. This feature does not install
-+an IPE policy or enroll keys.
++and a signer trusted by the kernel's dm-verity verification keyring. Containerd
++does not install an IPE policy or enroll keys.
 +
-+The strict path leaves named activation reuse unchanged. Each new activation
-+uses a fresh mapper, but retrying a task with the same ID can reuse an existing
-+activation without comparing mount specs or rechecking the signature. Remove
-+the prior task and deactivate its mounts before replacing it under the same ID.
-+Drain signed workloads before rolling back to a daemon without this support.
-+Ordinary EROFS layers and the overlayfs snapshotter are unchanged.
++## Cached snapshots and rollback
 +
-+The differ keeps a local `.signed` marker so a missing or damaged footer in an
-+ingested snapshot is rejected. Without the marker, containerd looks for both
-+the footer and the dm-verity superblock so footer magic alone does not classify
-+an ordinary layer as signed. Signed layers use individual mounts: the
-+userspace EROFS fsview and merged fsmeta cannot expose their raw bytes. This is
-+not a signature-enforcing image-selection or admission policy; unsigned OCI
-+images remain supported.
++- **Reopening a layer:** The local `.signed` marker makes a missing or damaged
++  footer an error. Without the marker, containerd checks for both the footer
++  and the dm-verity superblock; footer magic alone is not enough.
++- **Reading signed layers:** Each signed layer mounts separately. The userspace
++  EROFS fsview and merged fsmeta paths do not read signed layers as raw devices.
++- **Replacing a task:** A new activation creates a fresh mapper, but retrying
++  the same task ID can reuse an existing activation without comparing mount
++  specs or rechecking the signature. Remove the old task and deactivate its
++  mounts before replacing it under the same ID.
++- **Rolling back:** Drain signed workloads before switching to a daemon
++  without signed-layer support.
++
++Signed-layer verification is not an image admission policy. Unsigned OCI
++images remain supported, and ordinary EROFS and overlayfs paths are unchanged.
++
++## ACL IPE audit fallback
++
++When an IPE policy is active in audit mode, an eligible kernel signature
++rejection can retry with block integrity verification only. The retry requires
++successful cleanup of the first mapper. It does not verify signer trust;
++missing kernel support and block verification errors still stop the mount.
 +
 +## Mapper lifetime and crash recovery
 +
-+If containerd crashes after creating a mapper but before mounting it, the
-+mapper can survive a daemon restart. Name-based cleanup cannot identify it
-+because there is no mount to look up.
-+
 +Ordinary EROFS dm-verity mounts can share a mapper named by snapshot ID.
-+Containerd instead creates a private mapper for each new signed-layer
-+activation so the kernel checks the signature rather than reusing a mapper
-+that only has the same root hash. In particular, a strict activation must
-+not reuse the integrity-only mapper created by an IPE audit fallback.
++Each new signed-layer activation instead creates a private mapper so the
++kernel checks the signature rather than reusing a mapper with the same root
++hash. Strict activation must not reuse an integrity-only audit mapper.
 +
-+Before creating either mapper for a signed layer, containerd records its UUID
-+in `.signed-verity-uuid` in the mount target directory. The next activation
-+uses a fresh mapper name, but cleanup can still remove the orphan by its
-+recorded UUID. Ordinary dm-verity keeps its existing name-based cleanup.
++If containerd crashes after creating a mapper but before mounting it, there
++is no mount to look up. To recover, containerd records the mapper UUID in
++`.signed-verity-uuid` in the mount target directory before creating the
++mapper. Cleanup can then remove the orphan by UUID. Ordinary dm-verity keeps
++its existing name-based cleanup.
 +
-+The mount manager deletes `.signed-verity-uuid` with the activation directory
-+if teardown succeeds. If unmounting or mapper removal fails, it keeps
-+the record so garbage collection can retry.
++The mount manager deletes the record with the activation directory after
++successful teardown. If unmounting or mapper removal fails, it keeps the
++record so garbage collection can retry.
 diff --git a/docs/snapshotters/erofs.md b/docs/snapshotters/erofs.md
-index c49e381fed..d96aa922f2 100644
+index c49e381feda712eabdcf2252bad971218576bcfe..d96aa922f2cd82e619ace134e5fcd84f9de56d1d 100644
 --- a/docs/snapshotters/erofs.md
 +++ b/docs/snapshotters/erofs.md
 @@ -280,6 +280,13 @@ automatically reads all parameters from the superblock, ensuring that any corrup
@@ -150,7 +180,7 @@ index c49e381fed..d96aa922f2 100644
  For each layer, the EROFS snapshotter prepares a directory containing the
 diff --git a/internal/dmverity/signed_linux.go b/internal/dmverity/signed_linux.go
 new file mode 100644
-index 0000000000..2a20901852
+index 0000000000000000000000000000000000000000..2a20901852ab990612aff470ffb70a05ba32119e
 --- /dev/null
 +++ b/internal/dmverity/signed_linux.go
 @@ -0,0 +1,191 @@
@@ -347,7 +377,7 @@ index 0000000000..2a20901852
 +}
 diff --git a/internal/dmverity/signed_linux_test.go b/internal/dmverity/signed_linux_test.go
 new file mode 100644
-index 0000000000..02c9922133
+index 0000000000000000000000000000000000000000..02c99221336460792bcf2564312e4d6d71239c8a
 --- /dev/null
 +++ b/internal/dmverity/signed_linux_test.go
 @@ -0,0 +1,89 @@
@@ -442,7 +472,7 @@ index 0000000000..02c9922133
 +}
 diff --git a/internal/erofssigned/envelope.go b/internal/erofssigned/envelope.go
 new file mode 100644
-index 0000000000..ec1562eb92
+index 0000000000000000000000000000000000000000..ec1562eb92966077414c1c0161958994801e7566
 --- /dev/null
 +++ b/internal/erofssigned/envelope.go
 @@ -0,0 +1,212 @@
@@ -660,7 +690,7 @@ index 0000000000..ec1562eb92
 +}
 diff --git a/internal/erofssigned/envelope_test.go b/internal/erofssigned/envelope_test.go
 new file mode 100644
-index 0000000000..4f5cb2db10
+index 0000000000000000000000000000000000000000..4f5cb2db10e2061f8dcd62415ed5c708309a2972
 --- /dev/null
 +++ b/internal/erofssigned/envelope_test.go
 @@ -0,0 +1,207 @@
@@ -873,7 +903,7 @@ index 0000000000..4f5cb2db10
 +}
 diff --git a/internal/erofssigned/interop_test.go b/internal/erofssigned/interop_test.go
 new file mode 100644
-index 0000000000..b6819fd50e
+index 0000000000000000000000000000000000000000..b6819fd50e81a2294b6ce881d807323a285643ea
 --- /dev/null
 +++ b/internal/erofssigned/interop_test.go
 @@ -0,0 +1,204 @@
@@ -1083,7 +1113,7 @@ index 0000000000..b6819fd50e
 +}
 diff --git a/internal/ipe/audit_linux.go b/internal/ipe/audit_linux.go
 new file mode 100644
-index 0000000000..0dbc18cad1
+index 0000000000000000000000000000000000000000..0dbc18cad10c1c5278f216c9235d7027af0b7ed6
 --- /dev/null
 +++ b/internal/ipe/audit_linux.go
 @@ -0,0 +1,51 @@
@@ -1140,7 +1170,7 @@ index 0000000000..0dbc18cad1
 +}
 diff --git a/internal/ipe/audit_linux_test.go b/internal/ipe/audit_linux_test.go
 new file mode 100644
-index 0000000000..019b888464
+index 0000000000000000000000000000000000000000..019b88846400749c81a683634fc55f62e33fef9f
 --- /dev/null
 +++ b/internal/ipe/audit_linux_test.go
 @@ -0,0 +1,42 @@
@@ -1187,7 +1217,7 @@ index 0000000000..019b888464
 +	require.False(t, inAuditMode(root), "audit setting without an active policy")
 +}
 diff --git a/plugins/diff/erofs/differ.go b/plugins/diff/erofs/differ.go
-index 926f6e8f13..236ade5cc0 100644
+index 926f6e8f13a3e1fe521e257bf33348d897755acb..236ade5cc03b2ce144302cbea9812c9a351de964 100644
 --- a/plugins/diff/erofs/differ.go
 +++ b/plugins/diff/erofs/differ.go
 @@ -18,6 +18,7 @@ package erofs
@@ -1274,7 +1304,7 @@ index 926f6e8f13..236ade5cc0 100644
  	} else if s.enableTarIndex {
  		// Use the tar index method: generate tar index and append tar
 diff --git a/plugins/diff/erofs/plugin/plugin.go b/plugins/diff/erofs/plugin/plugin.go
-index 955fa26655..b4f02e671f 100644
+index 955fa266552f939207beb791195302ad6f963cb1..b4f02e671f806445c172b1ec0b88f3fad166f351 100644
 --- a/plugins/diff/erofs/plugin/plugin.go
 +++ b/plugins/diff/erofs/plugin/plugin.go
 @@ -18,6 +18,7 @@ package plugin
@@ -1312,7 +1342,7 @@ index 955fa26655..b4f02e671f 100644
  	})
 diff --git a/plugins/diff/erofs/signed.go b/plugins/diff/erofs/signed.go
 new file mode 100644
-index 0000000000..75a50715dd
+index 0000000000000000000000000000000000000000..75a50715dd92009121fc957a32c017e9b468cf41
 --- /dev/null
 +++ b/plugins/diff/erofs/signed.go
 @@ -0,0 +1,73 @@
@@ -1391,7 +1421,7 @@ index 0000000000..75a50715dd
 +}
 diff --git a/plugins/diff/erofs/signed_test.go b/plugins/diff/erofs/signed_test.go
 new file mode 100644
-index 0000000000..545cc7d680
+index 0000000000000000000000000000000000000000..545cc7d68057d26a0e4f8b5d6fc404fc959b6250
 --- /dev/null
 +++ b/plugins/diff/erofs/signed_test.go
 @@ -0,0 +1,77 @@
@@ -1473,7 +1503,7 @@ index 0000000000..545cc7d680
 +	return 0, errors.New("test reader failed")
 +}
 diff --git a/plugins/mount/erofs/plugin_linux.go b/plugins/mount/erofs/plugin_linux.go
-index ad96089660..e142f53aab 100644
+index ad96089660f2ef34effdf263011b71671b071563..e142f53aab655598bbf39cc7ad66ca36694fbcf6 100644
 --- a/plugins/mount/erofs/plugin_linux.go
 +++ b/plugins/mount/erofs/plugin_linux.go
 @@ -54,6 +54,17 @@ func (h *erofsMountHandler) Mount(ctx context.Context, m mount.Mount, mp string,
@@ -1530,7 +1560,7 @@ index ad96089660..e142f53aab 100644
  			"device":      deviceName,
 diff --git a/plugins/mount/erofs/signed_linux.go b/plugins/mount/erofs/signed_linux.go
 new file mode 100644
-index 0000000000..8995b46075
+index 0000000000000000000000000000000000000000..8995b46075765568cab9d81d56c26c96f496a1bf
 --- /dev/null
 +++ b/plugins/mount/erofs/signed_linux.go
 @@ -0,0 +1,199 @@
@@ -1735,7 +1765,7 @@ index 0000000000..8995b46075
 +}
 diff --git a/plugins/mount/erofs/signed_linux_test.go b/plugins/mount/erofs/signed_linux_test.go
 new file mode 100644
-index 0000000000..3b21682056
+index 0000000000000000000000000000000000000000..3b216820568523edb9fa61aab2d76e46e1a11ea7
 --- /dev/null
 +++ b/plugins/mount/erofs/signed_linux_test.go
 @@ -0,0 +1,71 @@
@@ -1811,7 +1841,7 @@ index 0000000000..3b21682056
 +	require.ErrorIs(t, err, unix.ELOOP)
 +}
 diff --git a/plugins/mount/fsview/erofs/erofs.go b/plugins/mount/fsview/erofs/erofs.go
-index 8039b33500..72e372e6d6 100644
+index 8039b33500ebe8049b9ce230c32c78177abb4a03..72e372e6d6e0ee2a98ef9fee8f1c64da02fe1fa2 100644
 --- a/plugins/mount/fsview/erofs/erofs.go
 +++ b/plugins/mount/fsview/erofs/erofs.go
 @@ -25,6 +25,7 @@ import (
@@ -1850,7 +1880,7 @@ index 8039b33500..72e372e6d6 100644
  	f, err := os.Open(m.Source)
  	if err != nil {
 diff --git a/plugins/snapshots/erofs/erofs.go b/plugins/snapshots/erofs/erofs.go
-index 66ec66eae3..9315087b3d 100644
+index 66ec66eae384c20850ecea66adb02b151289e416..9315087b3d51c87619cffd83c945483899c1779d 100644
 --- a/plugins/snapshots/erofs/erofs.go
 +++ b/plugins/snapshots/erofs/erofs.go
 @@ -32,6 +32,7 @@ import (
@@ -1905,7 +1935,7 @@ index 66ec66eae3..9315087b3d 100644
  	var options []string
  
 diff --git a/plugins/snapshots/erofs/erofs_linux_test.go b/plugins/snapshots/erofs/erofs_linux_test.go
-index 2f3b89ba27..5316feb080 100644
+index 2f3b89ba276d45b91d54d7bc1716406c230d715d..5316feb080afed7bf940a3113a8ff82c01ec053c 100644
 --- a/plugins/snapshots/erofs/erofs_linux_test.go
 +++ b/plugins/snapshots/erofs/erofs_linux_test.go
 @@ -37,6 +37,7 @@ import (
@@ -1955,7 +1985,7 @@ index 2f3b89ba27..5316feb080 100644
  // fsmeta is valid for the topmost parent, so it is the only lower. Since
  // overlayfs rejects a lowerdir with no upperdir, this collapses to a plain
 diff --git a/plugins/snapshots/erofs/plugin/plugin.go b/plugins/snapshots/erofs/plugin/plugin.go
-index cb297034d8..3862ea58d2 100644
+index cb297034d804edde19fbea1ed913c8fe900c3940..3862ea58d2c3fc88055539d7559116ec53892771 100644
 --- a/plugins/snapshots/erofs/plugin/plugin.go
 +++ b/plugins/snapshots/erofs/plugin/plugin.go
 @@ -19,6 +19,7 @@ package plugin
@@ -2006,7 +2036,7 @@ index cb297034d8..3862ea58d2 100644
  			var opts []erofs.Opt
  			root := ic.Properties[plugins.PropertyRootDir]
 diff --git a/plugins/snapshots/erofs/plugin/plugin_test.go b/plugins/snapshots/erofs/plugin/plugin_test.go
-index 78d6876c2d..5c29943d6d 100644
+index 78d6876c2dc031a248ec6e32f6980b6690af401b..5c29943d6d3e15a0f3d374e4a717ea66599de2a8 100644
 --- a/plugins/snapshots/erofs/plugin/plugin_test.go
 +++ b/plugins/snapshots/erofs/plugin/plugin_test.go
 @@ -17,6 +17,7 @@
@@ -2040,7 +2070,7 @@ index 78d6876c2d..5c29943d6d 100644
 +	}
  }
 diff --git a/vendor/github.com/containerd/go-dmverity/pkg/dm/dm_linux.go b/vendor/github.com/containerd/go-dmverity/pkg/dm/dm_linux.go
-index 87dd73c0b1..a07139c949 100644
+index 87dd73c0b19b1e4b08c83497e93f6f2525994c91..a07139c949581adc90dad211d10332edfdc46389 100644
 --- a/vendor/github.com/containerd/go-dmverity/pkg/dm/dm_linux.go
 +++ b/vendor/github.com/containerd/go-dmverity/pkg/dm/dm_linux.go
 @@ -175,9 +175,17 @@ func makeBaseIoctl(name, uuid string, totalDataSize int) dmIoctl {

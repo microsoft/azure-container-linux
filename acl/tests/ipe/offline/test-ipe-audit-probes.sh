@@ -302,6 +302,33 @@ test_probe_matrix_summary() (
     grep -Fq 'reason=missing-stdout' <<< "${output}"
 )
 
+test_native_erofs_profile() {
+    local overlay defaults arch config bad
+    overlay="${SCRIPT_DIR}/build_library/rpm/additional_files/containerd2/containerd-acl-erofs.toml"
+    defaults=$'[plugins.\047io.containerd.differ.v1.erofs\047]\n  signed_dmverity_erofs = false'
+    for arch in amd64 arm64; do
+        config="$(sed "s/@PLATFORM_ARCH@/${arch}/g" "${overlay}")"
+        ipe_check_native_erofs_profile "${arch}" "${defaults}" "${config}"
+    done
+    if ipe_check_native_erofs_profile arm64 "" "${config}" ||
+        ipe_check_native_erofs_profile amd64 "${defaults}" "${config}"; then
+        echo "Unsupported binary or wrong signed EROFS platform passed" >&2
+        return 1
+    fi
+    for bad in \
+        "${config/signed_dmverity_erofs = true/signed_dmverity_erofs = false}" \
+        "${config/dmverity_mode = \"auto\"/dmverity_mode = \"off\"}" \
+        "${config/snapshotter = \"erofs\"/snapshotter = \"overlayfs\"}" \
+        "${config/default = \[\"erofs\", \"walking\"\]/default = [\"walking\"]}" \
+        $'disabled_plugins = ["io.containerd.mount-handler.v1.erofs"]\n'"${config}"; do
+        if ipe_check_native_erofs_profile arm64 "${defaults}" "${bad}"; then
+            echo "Incorrect effective native EROFS config passed" >&2
+            return 1
+        fi
+    done
+}
+
+test_native_erofs_profile
 test_inventory
 test_target_events
 test_probe_payload

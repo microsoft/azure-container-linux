@@ -1,14 +1,13 @@
-From f786f4916f458816c7c39b8671688a3e92f714a7 Mon Sep 17 00:00:00 2001
+From b7d57e4999b80acc93a56e92b7604047d50422c9 Mon Sep 17 00:00:00 2001
 From: Dallas Delaney <dadelan@microsoft.com>
 Date: Thu, 3 Dec 2026 00:01:14 +0000
-Subject: [PATCH] cri: select the resolved image config at container creation
+Subject: [PATCH] cri: backport resolved config selection at create
 
-Adapt the create and retry-unpack behavior of containerd/containerd#14605 (cec39b42b203cecf855f8df5f7a158391052ecb6). Select the manifest for the resolved CRI config ID using the persisted pull platform or the client default. Use that manifest for workloads and pause, preserving it during retry-unpack.
+Adapt the create and retry-unpack behavior from upstream commit cec39b42b203cecf855f8df5f7a158391052ecb6. Select the manifest for the resolved CRI config ID using the persisted pull platform or the client default. Use that manifest for workloads and pause, preserving it during retry-unpack.
 
 Keep the 2.3.7 image store and resolver, without the draft per-handler variant lifecycle, and leave the image-volume lookup and key on the existing path.
 
 Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>
-Copilot-Session: 3ee5a7a9-81c1-4429-89fd-c54c9bcb1db6
 
 diff --git a/internal/cri/opts/container.go b/internal/cri/opts/container.go
 index 563d2a9835..e73bc35ecb 100644

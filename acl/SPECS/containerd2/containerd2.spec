@@ -3,7 +3,7 @@
 %define pmc_base_version 2.3.7
 %define pmc_base_release 1
 # Exact vendored source tree reconstructed in %prep from the upstream tarball.
-%define commit_hash 30ceb4e356c26fbdab480b73ecfb6d775f99a0dd
+%define commit_hash e59985ec9caa34b9a25163105ecf75dbf0fda9d3
 
 Summary: Industry-standard container runtime
 Name: %{upstream_name}2

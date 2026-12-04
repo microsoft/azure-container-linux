@@ -1,12 +1,11 @@
-From 4621e8f693ffa2eca2809224c111ae508f569b78 Mon Sep 17 00:00:00 2001
+From 7ab2df07d043a46d458d49ff910a9be537575586 Mon Sep 17 00:00:00 2001
 From: Dallas Delaney <dadelan@microsoft.com>
 Date: Wed, 2 Dec 2026 21:24:47 +0000
 Subject: [PATCH] cri: backport runtime-platform selection for image pulls
 
-Backport containerd/containerd#14314 (43aa4ea134f3e50791b8537c48a18303f0fcc775). Keep the 2.3.7 explicit snapshotter override without overriding the resolved runtime platform.
+Backport the upstream runtime-platform selection change (43aa4ea134f3e50791b8537c48a18303f0fcc775). Keep the 2.3.7 explicit snapshotter override without overriding the resolved runtime platform.
 
 Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>
-Copilot-Session: 3ee5a7a9-81c1-4429-89fd-c54c9bcb1db6
 
 diff --git a/core/transfer/local/transfer.go b/core/transfer/local/transfer.go
 index 568d993a03..19dff90a60 100644
