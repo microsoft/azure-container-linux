@@ -7,10 +7,6 @@
 decision = "keep"
 reason = "Production container runtime."
 
-["containerd2-acl"]
-decision = "keep"
-reason = "ACL-specific containerd configuration."
-
 ["runc"]
 decision = "keep"
 reason = "OCI runtime required by containerd."

@@ -79,6 +79,41 @@ class SysextReportTests(unittest.TestCase):
         with (self.root / "out/package-decisions.csv").open(newline="") as stream:
             self.assertEqual([row["NVRA"] for row in csv.DictReader(stream)], [self.service.nvra])
 
+    def test_containerd_policy_accepts_installed_runtime_packages(self):
+        policy = Path(__file__).resolve().parents[3] / "acl/package-decisions-sysext-containerd.toml"
+        decisions, _ = report.load_decision_files([policy])
+        for architecture in ("x86_64", "aarch64"):
+            packages = [self.base] + [
+                report.Package(name, version, release, architecture, 1)
+                for name, version, release in (
+                    ("containerd2", "2.3.7", "3.azl3"),
+                    ("runc", "1.4.4", "1.azl3"),
+                    ("erofs-utils", "1.8.5", "3.azl3"),
+                    ("xxhash-libs", "0.8.2", "2.azl3"),
+                )
+            ]
+            with (
+                self.subTest(architecture=architecture),
+                patch.object(report, "current_image_snapshot",
+                             return_value=contextlib.nullcontext((self.root, {}))),
+                patch.object(report, "query_database",
+                             return_value=(packages, {p.nvra: set() for p in packages}, architecture)),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                report.collect_current_inventory(
+                    self.root, self.root / "work", "rpm", "dnf5", "dnf5", decisions,
+                    require_all_policy_packages=True, sysext_base_inventory=self.base.nvra + "\n",
+                )
+                with (
+                    patch.object(report, "query_database",
+                                 return_value=([p for p in packages if p.name != "runc"], {}, architecture)),
+                    self.assertRaisesRegex(report.InventoryError, "not installed in the image: runc"),
+                ):
+                    report.collect_current_inventory(
+                        self.root, self.root / "work", "rpm", "dnf5", "dnf5", decisions,
+                        require_all_policy_packages=True, sysext_base_inventory=self.base.nvra + "\n",
+                    )
+
     def test_changed_base_is_rejected_before_removal_validation(self):
         with (
             patch.object(report, "current_image_snapshot",
