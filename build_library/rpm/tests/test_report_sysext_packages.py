@@ -110,6 +110,35 @@ class SysextReportTests(unittest.TestCase):
             with self.subTest(inventory=inventory), self.assertRaises(report.InventoryError):
                 report.sysext_base_package_names(inventory)
 
+    def test_containerd_policy_accepts_current_package_set(self):
+        policy = Path(__file__).resolve().parents[3] / "acl/package-decisions-sysext-containerd.toml"
+        decisions, _ = report.load_decision_file(policy)
+        for architecture in ("x86_64", "aarch64"):
+            with self.subTest(architecture=architecture):
+                packages = [self.base] + [
+                    report.Package(name, "1", "1", architecture, 20)
+                    for name in ("containerd2", "runc", "erofs-utils", "xxhash-libs")
+                ]
+                graph = {package.nvra: set() for package in packages}
+                with (
+                    patch.object(report, "current_image_snapshot",
+                                 return_value=contextlib.nullcontext((self.root, {}))),
+                    patch.object(report, "query_database", return_value=(packages, graph, architecture)),
+                    patch.object(report, "validate_removal") as validate,
+                ):
+                    inventory, dependents, _, _ = report.collect_current_inventory(
+                        self.root, self.root / "work", "rpm", "dnf5", "dnf5", decisions,
+                        require_all_policy_packages=True, sysext_base_inventory=self.base.nvra + "\n",
+                    )
+                validate.assert_not_called()
+                self.assertEqual(inventory, packages)
+                self.assertEqual(report.report_dependents(inventory, dependents, decisions), graph)
+                with self.assertRaisesRegex(report.InventoryError, "containerd2"):
+                    report.validate_package_presence(
+                        decisions, [package for package in packages if package.name != "containerd2"],
+                        require_all_policy_packages=True,
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()
