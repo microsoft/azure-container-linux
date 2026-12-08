@@ -67,6 +67,15 @@ _sed_delete_range() {
 _dracut_patch_bootengine_modules() {
     local root_fs_dir="$1"
 
+    # Azure Linux 4 packages the Afterburn metadata client under its current
+    # name, while Flatcar bootengine still installs units and dracut wrappers
+    # that invoke the historical coreos-metadata name.
+    if [[ -x "${root_fs_dir}/usr/bin/afterburn" ]] &&
+       [[ ! -e "${root_fs_dir}/usr/bin/coreos-metadata" ]]; then
+        info "RPM mode: Linking coreos-metadata to the AZL4 afterburn binary"
+        sudo ln -s afterburn "${root_fs_dir}/usr/bin/coreos-metadata"
+    fi
+
     # Non-host-only cryptsetup auto-adds available token modules. Keep TPM2
     # for vTPM-enabled VMs; exclude FIDO2 and PKCS#11 from this image.
     for mod in 91fido2 91pkcs11; do
