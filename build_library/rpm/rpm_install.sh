@@ -1119,6 +1119,7 @@ rpm_configure_selinux() {
     sudo tee "${root_fs_dir}/var/lib/selinux/targeted/active/booleans.local" > /dev/null << EOF
 container_mounton_non_security=1
 container_use_host_all_caps=1
+container_use_samba=1
 cron_read_generic_user_content=1
 tmpfiles_manage_all_non_security=1
 user_all_users_send_syslog=1
