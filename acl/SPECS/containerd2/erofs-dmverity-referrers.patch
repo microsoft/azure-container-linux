@@ -1,12 +1,12 @@
 Subject: [PATCH] erofs: integrate ACL dm-verity referrers
 
 Source: https://github.com/dallasd1/containerd
-Base: f2ffd5c12bd8e2bea360e268da054f27eb3612ea
-Tip: 8f10457eefd91853c0cde14f940beecf75bd539f
+Base: a20fdb6fc512bfc3ff1ec29f3d41ba1371ffe932
+Tip: d002b4b6a9e55c9216f0063e424aba3952c9bef9
 
-Diff from Base to Tip restricted to runtime paths, with the five existing
-EROFS test call sites adjusted for the updated mount helper signatures.
-Apply after the shared Azure Linux patches.
+Production diff from Base to Tip, plus five existing EROFS test call-site
+updates for the changed mount helper signatures. Apply after the shared
+Azure Linux patches.
 
 diff --git a/client/container_opts.go b/client/container_opts.go
 index 79b03da2dc525ca55fee81df57fa2444bfb67215..61b8e5a0a7025c799f2ced63f1d654bac4c68bc1 100644
@@ -65,6 +65,72 @@ index 79b03da2dc525ca55fee81df57fa2444bfb67215..61b8e5a0a7025c799f2ced63f1d654ba
  		c.Snapshotter, err = client.resolveSnapshotterName(ctx, c.Snapshotter)
  		if err != nil {
  			return err
+diff --git a/core/images/usage/calculator.go b/core/images/usage/calculator.go
+index fd5493958a299c6e6056a802039fca9514bd8c1c..fa9d70617405e56220005c8f089d287b7d36856b 100644
+--- a/core/images/usage/calculator.go
++++ b/core/images/usage/calculator.go
+@@ -26,6 +26,7 @@ import (
+ 	"github.com/containerd/containerd/v2/core/snapshots"
+ 	"github.com/containerd/errdefs"
+ 	"github.com/containerd/platforms"
++	"github.com/opencontainers/go-digest"
+ 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
+ 
+ 	"golang.org/x/sync/semaphore"
+@@ -122,24 +123,39 @@ func CalculateImageUsage(ctx context.Context, i images.Image, provider content.I
+ 				}
+ 
+ 				if config.snapshots != nil {
+-					for k, v := range info.Labels {
+-						const prefix = "containerd.io/gc.ref.snapshot."
+-						if !strings.HasPrefix(k, prefix) {
+-							continue
++					labelSets := []map[string]string{info.Labels}
++					if referrer := info.Labels["containerd.io/gc.ref.content.dmverity"]; referrer != "" {
++						retained, err := provider.Info(ctx, digest.Digest(referrer))
++						if err != nil {
++							return nil, err
+ 						}
++						labelSets = append(labelSets, retained.Labels)
++					}
++					for _, labels := range labelSets {
++						for k, v := range labels {
++							const prefix = "containerd.io/gc.ref.snapshot."
++							if !strings.HasPrefix(k, prefix) {
++								continue
++							}
+ 
+-						sn := config.snapshots(k[len(prefix):])
+-						if sn == nil {
+-							continue
+-						}
++							// Snapshotter names can now be in the form of <snapshotter>/<snapshot>. For example, "erofs/dmverity".
++							snapshotterName := k[len(prefix):]
++							if separator := strings.IndexByte(snapshotterName, '/'); separator >= 0 {
++								snapshotterName = snapshotterName[:separator]
++							}
++							sn := config.snapshots(snapshotterName)
++							if sn == nil {
++								continue
++							}
+ 
+-						u, err := sn.Usage(ctx, v)
+-						if err != nil {
+-							if !errdefs.IsNotFound(err) && !errdefs.IsInvalidArgument(err) {
+-								return nil, err
++							u, err := sn.Usage(ctx, v)
++							if err != nil {
++								if !errdefs.IsNotFound(err) && !errdefs.IsInvalidArgument(err) {
++									return nil, err
++								}
++							} else {
++								usage += u.Size
+ 							}
+-						} else {
+-							usage += u.Size
+ 						}
+ 					}
+ 				}
 diff --git a/core/remotes/docker/referrers.go b/core/remotes/docker/referrers.go
 index 503f06d72c3ee5bf4a8d6b752a21a7982e20589f..7a21660b0b3c136d9d0dcff0b794b284302aacb3 100644
 --- a/core/remotes/docker/referrers.go
@@ -1164,7 +1230,7 @@ index c680536dd9d027ddb1ba601aaa22e18d29bad35c..c798622e10d13a3acedd81a97b926cdd
 +	return i.IsUnpacked(ctx, snapshotter)
 +}
 diff --git a/internal/cri/server/images/image_pull.go b/internal/cri/server/images/image_pull.go
-index ec3cdf78e286fd7301c7830bda2a058b28645cbd..4f5f0d2bb4eae94e7b13dea3696b300cb2432d6a 100644
+index 34e0a19b11827814982954ade8ffa52893507802..a0149931c1643cf4c25092dab1fb7cd2eecf5f56 100644
 --- a/internal/cri/server/images/image_pull.go
 +++ b/internal/cri/server/images/image_pull.go
 @@ -25,6 +25,7 @@ import (
@@ -1825,10 +1891,10 @@ index 0000000000000000000000000000000000000000..5a85e35bbcdeb3be033e42bd4da6e7d0
 +}
 diff --git a/pkg/snapshotters/dmverity_referrers.go b/pkg/snapshotters/dmverity_referrers.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..f81723a2a144c8e3dd6cf46955aec091b592b5ec
+index 0000000000000000000000000000000000000000..0e0a592e34b0aad73487a1f55a3a80ddc764e2a4
 --- /dev/null
 +++ b/pkg/snapshotters/dmverity_referrers.go
-@@ -0,0 +1,806 @@
+@@ -0,0 +1,813 @@
 +/*
 +   Copyright The containerd Authors.
 +
@@ -2417,8 +2483,15 @@ index 0000000000000000000000000000000000000000..f81723a2a144c8e3dd6cf46955aec091
 +		return err
 +	}
 +	current, _, _, err := parseDmverityObservation(info)
-+	if err != nil || current != rotation.previous {
++	if err != nil {
 +		return err
++	}
++	if current == rotation.candidate {
++		return nil
++	}
++	if current != rotation.previous {
++		return fmt.Errorf("dm-verity selection changed from %s to %s before publishing %s: %w",
++			rotation.previous, current, rotation.candidate, errdefs.ErrAborted)
 +	}
 +	if err := ctx.Err(); err != nil {
 +		return err
@@ -3225,7 +3298,7 @@ index 8039b33500ebe8049b9ce230c32c78177abb4a03..5b85e7efb226ed9f34a09d5fa6c8bdb5
  	if err != nil {
  		return nil, err
 diff --git a/plugins/snapshots/erofs/erofs.go b/plugins/snapshots/erofs/erofs.go
-index 66ec66eae384c20850ecea66adb02b151289e416..d75f6578fe5408541d3d045ed7a4ba10301143df 100644
+index c393bad3de6c72c3ea9522bc03ebfbf9291bbd8e..a524405caf0706167e6355705f9a9a750f65419f 100644
 --- a/plugins/snapshots/erofs/erofs.go
 +++ b/plugins/snapshots/erofs/erofs.go
 @@ -34,6 +34,7 @@ import (
@@ -3236,7 +3309,7 @@ index 66ec66eae384c20850ecea66adb02b151289e416..d75f6578fe5408541d3d045ed7a4ba10
  )
  
  const snapshotTempDirPrefix = "new-"
-@@ -51,6 +52,8 @@ type SnapshotterConfig struct {
+@@ -53,6 +54,8 @@ type SnapshotterConfig struct {
  	remapIDs    bool
  	// dmverityMode controls dm-verity behavior: "auto" (use if .dmverity exists), "on" (require .dmverity), "off" (disable)
  	dmverityMode string
@@ -3245,7 +3318,7 @@ index 66ec66eae384c20850ecea66adb02b151289e416..d75f6578fe5408541d3d045ed7a4ba10
  }
  
  // Opt is an option to configure the erofs snapshotter
-@@ -84,6 +87,13 @@ func WithDmverityMode(mode string) Opt {
+@@ -93,6 +96,13 @@ func WithDmverityMode(mode string) Opt {
  	}
  }
  
@@ -3259,7 +3332,7 @@ index 66ec66eae384c20850ecea66adb02b151289e416..d75f6578fe5408541d3d045ed7a4ba10
  // WithDefaultSize creates a default size writable layer for active snapshots
  func WithDefaultSize(size int64) Opt {
  	return func(config *SnapshotterConfig) {
-@@ -105,15 +115,16 @@ type MetaStore interface {
+@@ -114,16 +124,17 @@ type MetaStore interface {
  }
  
  type snapshotter struct {
@@ -3268,6 +3341,7 @@ index 66ec66eae384c20850ecea66adb02b151289e416..d75f6578fe5408541d3d045ed7a4ba10
 -	ovlOptions      []string
 -	enableFsverity  bool
 -	setImmutable    bool
+-	fsyncOnCommit   bool
 -	defaultWritable int64
 -	blockMode       bool
 -	remapIDs        bool
@@ -3277,6 +3351,7 @@ index 66ec66eae384c20850ecea66adb02b151289e416..d75f6578fe5408541d3d045ed7a4ba10
 +	ovlOptions              []string
 +	enableFsverity          bool
 +	setImmutable            bool
++	fsyncOnCommit           bool
 +	defaultWritable         int64
 +	blockMode               bool
 +	remapIDs                bool
@@ -3285,7 +3360,7 @@ index 66ec66eae384c20850ecea66adb02b151289e416..d75f6578fe5408541d3d045ed7a4ba10
  }
  
  // NewSnapshotter returns a Snapshotter which uses EROFS+OverlayFS. The layers
-@@ -133,14 +144,17 @@ func NewSnapshotter(root string, opts ...Opt) (snapshots.Snapshotter, error) {
+@@ -143,14 +154,17 @@ func NewSnapshotter(root string, opts ...Opt) (snapshots.Snapshotter, error) {
  	if config.dmverityMode != "auto" && config.dmverityMode != "on" && config.dmverityMode != "off" {
  		return nil, fmt.Errorf("invalid dmverity_mode %q: must be \"auto\", \"on\", or \"off\"", config.dmverityMode)
  	}
@@ -3305,7 +3380,7 @@ index 66ec66eae384c20850ecea66adb02b151289e416..d75f6578fe5408541d3d045ed7a4ba10
  		}
  	}
  
-@@ -181,15 +195,16 @@ func NewSnapshotter(root string, opts ...Opt) (snapshots.Snapshotter, error) {
+@@ -191,16 +205,17 @@ func NewSnapshotter(root string, opts ...Opt) (snapshots.Snapshotter, error) {
  	}
  
  	return &snapshotter{
@@ -3314,6 +3389,7 @@ index 66ec66eae384c20850ecea66adb02b151289e416..d75f6578fe5408541d3d045ed7a4ba10
 -		ovlOptions:      config.ovlOptions,
 -		enableFsverity:  config.enableFsverity,
 -		setImmutable:    config.setImmutable,
+-		fsyncOnCommit:   config.fsyncOnCommit,
 -		defaultWritable: config.defaultSize,
 -		blockMode:       config.defaultSize > 0,
 -		remapIDs:        config.remapIDs,
@@ -3323,6 +3399,7 @@ index 66ec66eae384c20850ecea66adb02b151289e416..d75f6578fe5408541d3d045ed7a4ba10
 +		ovlOptions:              config.ovlOptions,
 +		enableFsverity:          config.enableFsverity,
 +		setImmutable:            config.setImmutable,
++		fsyncOnCommit:           config.fsyncOnCommit,
 +		defaultWritable:         config.defaultSize,
 +		blockMode:               config.defaultSize > 0,
 +		remapIDs:                config.remapIDs,
@@ -3331,7 +3408,7 @@ index 66ec66eae384c20850ecea66adb02b151289e416..d75f6578fe5408541d3d045ed7a4ba10
  	}, nil
  }
  
-@@ -310,11 +325,24 @@ func (s *snapshotter) applyDmverityPolicy(layerBlob string) (string, error) {
+@@ -346,11 +361,24 @@ func (s *snapshotter) applyDmverityPolicy(layerBlob string) (string, error) {
  }
  
  // createErofsMount creates a mount specification for an EROFS layer.
@@ -3359,7 +3436,7 @@ index 66ec66eae384c20850ecea66adb02b151289e416..d75f6578fe5408541d3d045ed7a4ba10
  		return mount.Mount{}, err
  	} else if dmverityOpt != "" {
  		options = append(options, dmverityOpt)
-@@ -327,7 +355,21 @@ func (s *snapshotter) createErofsMount(layerBlob string) (mount.Mount, error) {
+@@ -363,7 +391,21 @@ func (s *snapshotter) createErofsMount(layerBlob string) (mount.Mount, error) {
  	}, nil
  }
  
@@ -3382,7 +3459,7 @@ index 66ec66eae384c20850ecea66adb02b151289e416..d75f6578fe5408541d3d045ed7a4ba10
  	var options []string
  
  	if len(snap.ParentIDs) == 0 {
-@@ -340,7 +382,7 @@ func (s *snapshotter) mounts(snap storage.Snapshot, info snapshots.Info) ([]moun
+@@ -376,7 +418,7 @@ func (s *snapshotter) mounts(snap storage.Snapshot, info snapshots.Info) ([]moun
  					return nil, err
  				}
  			}
@@ -3391,7 +3468,7 @@ index 66ec66eae384c20850ecea66adb02b151289e416..d75f6578fe5408541d3d045ed7a4ba10
  			if err != nil {
  				return nil, fmt.Errorf("failed to create erofs mount: %w", err)
  			}
-@@ -426,7 +468,7 @@ func (s *snapshotter) mounts(snap storage.Snapshot, info snapshots.Info) ([]moun
+@@ -462,7 +504,7 @@ func (s *snapshotter) mounts(snap storage.Snapshot, info snapshots.Info) ([]moun
  		if err != nil {
  			return nil, err
  		}
@@ -3400,7 +3477,7 @@ index 66ec66eae384c20850ecea66adb02b151289e416..d75f6578fe5408541d3d045ed7a4ba10
  		if err != nil {
  			return nil, fmt.Errorf("failed to create erofs mount: %w", err)
  		}
-@@ -436,12 +478,24 @@ func (s *snapshotter) mounts(snap storage.Snapshot, info snapshots.Info) ([]moun
+@@ -472,12 +514,24 @@ func (s *snapshotter) mounts(snap storage.Snapshot, info snapshots.Info) ([]moun
  	// first marks the start of the lowerdir range. A merged fsmeta ends the
  	// range but never moves its start: lowers stacked above it stay in range.
  	first := len(mounts)
@@ -3428,7 +3505,7 @@ index 66ec66eae384c20850ecea66adb02b151289e416..d75f6578fe5408541d3d045ed7a4ba10
  		}
  
  		layerBlob, err := s.lowerPath(snap.ParentIDs[i])
-@@ -449,7 +503,7 @@ func (s *snapshotter) mounts(snap storage.Snapshot, info snapshots.Info) ([]moun
+@@ -485,7 +539,7 @@ func (s *snapshotter) mounts(snap storage.Snapshot, info snapshots.Info) ([]moun
  			return nil, err
  		}
  
@@ -3437,7 +3514,7 @@ index 66ec66eae384c20850ecea66adb02b151289e416..d75f6578fe5408541d3d045ed7a4ba10
  		if err != nil {
  			return nil, fmt.Errorf("failed to create erofs mount for parent %s: %w", snap.ParentIDs[i], err)
  		}
-@@ -491,9 +545,11 @@ func (s *snapshotter) mounts(snap storage.Snapshot, info snapshots.Info) ([]moun
+@@ -527,9 +581,11 @@ func (s *snapshotter) mounts(snap storage.Snapshot, info snapshots.Info) ([]moun
  
  func (s *snapshotter) createSnapshot(ctx context.Context, kind snapshots.Kind, key, parent string, opts []snapshots.Opt) (_ []mount.Mount, err error) {
  	var (
@@ -3452,7 +3529,7 @@ index 66ec66eae384c20850ecea66adb02b151289e416..d75f6578fe5408541d3d045ed7a4ba10
  	)
  
  	defer func() {
-@@ -528,6 +584,10 @@ func (s *snapshotter) createSnapshot(ctx context.Context, kind snapshots.Kind, k
+@@ -564,6 +620,10 @@ func (s *snapshotter) createSnapshot(ctx context.Context, kind snapshots.Kind, k
  		if err != nil {
  			return fmt.Errorf("failed to get snapshot info: %w", err)
  		}
@@ -3463,7 +3540,7 @@ index 66ec66eae384c20850ecea66adb02b151289e416..d75f6578fe5408541d3d045ed7a4ba10
  
  		// In non-block mode, set the ownership of the upperdir so that
  		// user-namespace-remapped containers can write to it.
-@@ -584,12 +644,13 @@ func (s *snapshotter) createSnapshot(ctx context.Context, kind snapshots.Kind, k
+@@ -620,12 +680,13 @@ func (s *snapshotter) createSnapshot(ctx context.Context, kind snapshots.Kind, k
  			return fmt.Errorf("failed to rename: %w", err)
  		}
  		td = ""
@@ -3479,7 +3556,7 @@ index 66ec66eae384c20850ecea66adb02b151289e416..d75f6578fe5408541d3d045ed7a4ba10
  }
  
  func (s *snapshotter) Prepare(ctx context.Context, key, parent string, opts ...snapshots.Opt) ([]mount.Mount, error) {
-@@ -637,28 +698,87 @@ func (s *snapshotter) commitBlock(ctx context.Context, layerBlob string, id stri
+@@ -673,28 +734,87 @@ func (s *snapshotter) commitBlock(ctx context.Context, layerBlob string, id stri
  	return nil
  }
  
@@ -3568,7 +3645,7 @@ index 66ec66eae384c20850ecea66adb02b151289e416..d75f6578fe5408541d3d045ed7a4ba10
  		if cerr := s.commitBlock(ctx, layerBlob, id); cerr != nil {
  			if errdefs.IsNotImplemented(cerr) {
  				return err
-@@ -666,6 +786,11 @@ func (s *snapshotter) Commit(ctx context.Context, name, key string, opts ...snap
+@@ -702,6 +822,11 @@ func (s *snapshotter) Commit(ctx context.Context, name, key string, opts ...snap
  			return cerr
  		}
  	}
@@ -3580,7 +3657,7 @@ index 66ec66eae384c20850ecea66adb02b151289e416..d75f6578fe5408541d3d045ed7a4ba10
  
  	// Enable fsverity on the EROFS layer if configured
  	if s.enableFsverity {
-@@ -692,7 +817,24 @@ func (s *snapshotter) Commit(ctx context.Context, name, key string, opts ...snap
+@@ -734,7 +859,24 @@ func (s *snapshotter) Commit(ctx context.Context, name, key string, opts ...snap
  		if err != nil {
  			return err
  		}
@@ -3606,7 +3683,7 @@ index 66ec66eae384c20850ecea66adb02b151289e416..d75f6578fe5408541d3d045ed7a4ba10
  			return fmt.Errorf("failed to commit snapshot %s: %w", key, err)
  		}
  		return nil
-@@ -700,8 +842,11 @@ func (s *snapshotter) Commit(ctx context.Context, name, key string, opts ...snap
+@@ -742,8 +884,11 @@ func (s *snapshotter) Commit(ctx context.Context, name, key string, opts ...snap
  }
  
  func (s *snapshotter) Mounts(ctx context.Context, key string) (_ []mount.Mount, err error) {
@@ -3620,7 +3697,7 @@ index 66ec66eae384c20850ecea66adb02b151289e416..d75f6578fe5408541d3d045ed7a4ba10
  	if err := s.ms.WithTransaction(ctx, false, func(ctx context.Context) error {
  		snap, err = storage.GetSnapshot(ctx, key)
  		if err != nil {
-@@ -712,11 +857,15 @@ func (s *snapshotter) Mounts(ctx context.Context, key string) (_ []mount.Mount,
+@@ -754,11 +899,15 @@ func (s *snapshotter) Mounts(ctx context.Context, key string) (_ []mount.Mount,
  		if err != nil {
  			return fmt.Errorf("failed to get snapshot info: %w", err)
  		}
@@ -3638,10 +3715,10 @@ index 66ec66eae384c20850ecea66adb02b151289e416..d75f6578fe5408541d3d045ed7a4ba10
  
  func (s *snapshotter) getCleanupDirectories(ctx context.Context) ([]string, error) {
 diff --git a/plugins/snapshots/erofs/erofs_linux_test.go b/plugins/snapshots/erofs/erofs_linux_test.go
-index 2f3b89ba276d45b91d54d7bc1716406c230d715d..6715a8c56b52991a7f27084e686447b5735148b8 100644
+index 8a91fdd218d8bfc8096d81def9b39f6233c1fecc..1a226339ce5a3a847ddcda071d09049ccd9242c0 100644
 --- a/plugins/snapshots/erofs/erofs_linux_test.go
 +++ b/plugins/snapshots/erofs/erofs_linux_test.go
-@@ -417,7 +417,7 @@ func TestCreateErofsMount(t *testing.T) {
+@@ -432,7 +432,7 @@ func TestCreateErofsMount(t *testing.T) {
  	}
  
  	t.Run("creates regular erofs mount", func(t *testing.T) {
@@ -3650,7 +3727,7 @@ index 2f3b89ba276d45b91d54d7bc1716406c230d715d..6715a8c56b52991a7f27084e686447b5
  		require.NoError(t, err)
  
  		assert.Equal(t, "erofs", m.Type)
-@@ -430,7 +430,7 @@ func TestCreateErofsMount(t *testing.T) {
+@@ -445,7 +445,7 @@ func TestCreateErofsMount(t *testing.T) {
  		s.dmverityMode = "on"
  		createDmverityMetadata(t, layerBlob)
  
@@ -3659,7 +3736,7 @@ index 2f3b89ba276d45b91d54d7bc1716406c230d715d..6715a8c56b52991a7f27084e686447b5
  		require.NoError(t, err)
  		// Mount type is always "erofs" - dm-verity detection happens in mount handler
  		assert.Equal(t, "erofs", m.Type)
-@@ -449,7 +449,7 @@ func TestCreateErofsMount(t *testing.T) {
+@@ -464,7 +464,7 @@ func TestCreateErofsMount(t *testing.T) {
  
  		s.dmverityMode = "off"
  
@@ -3668,7 +3745,7 @@ index 2f3b89ba276d45b91d54d7bc1716406c230d715d..6715a8c56b52991a7f27084e686447b5
  		require.NoError(t, err)
  
  		assert.Equal(t, "erofs", m.Type)
-@@ -824,7 +824,7 @@ func TestMountsWithMergedFsMeta(t *testing.T) {
+@@ -839,7 +839,7 @@ func TestMountsWithMergedFsMeta(t *testing.T) {
  	snap := storage.Snapshot{Kind: snapshots.KindView, ParentIDs: parents}
  	info := snapshots.Info{}
  
@@ -3677,7 +3754,7 @@ index 2f3b89ba276d45b91d54d7bc1716406c230d715d..6715a8c56b52991a7f27084e686447b5
  	require.NoError(t, err)
  
  	// Expect: [erofs(p0), erofs(p1), erofs(fsmeta p2, device=p3,p2), overlay]
-@@ -869,7 +869,7 @@ func TestMountsWithMergedFsMetaOnTopParent(t *testing.T) {
+@@ -884,7 +884,7 @@ func TestMountsWithMergedFsMetaOnTopParent(t *testing.T) {
  	snap := storage.Snapshot{Kind: snapshots.KindView, ParentIDs: parents}
  	info := snapshots.Info{}
  
@@ -3687,10 +3764,10 @@ index 2f3b89ba276d45b91d54d7bc1716406c230d715d..6715a8c56b52991a7f27084e686447b5
  
  	require.Len(t, mounts, 2)
 diff --git a/plugins/snapshots/erofs/plugin/plugin.go b/plugins/snapshots/erofs/plugin/plugin.go
-index cb297034d804edde19fbea1ed913c8fe900c3940..2074d2d84f3c734e32e03a27d8eb747dc7b04745 100644
+index d7f4697b169c0cdab1082359bb77b8abbad36236..f9a389a73ae246edf37cf47a07f691881a04a7bd 100644
 --- a/plugins/snapshots/erofs/plugin/plugin.go
 +++ b/plugins/snapshots/erofs/plugin/plugin.go
-@@ -56,6 +56,9 @@ type Config struct {
+@@ -59,6 +59,9 @@ type Config struct {
  	// DmverityMode controls dm-verity behavior: "auto" (use if available), "on" (require), "off" (disable)
  	// Linux only
  	DmverityMode string `toml:"dmverity_mode"`
@@ -3700,7 +3777,7 @@ index cb297034d804edde19fbea1ed913c8fe900c3940..2074d2d84f3c734e32e03a27d8eb747d
  }
  
  // snapshotterPlatforms returns the platforms this snapshotter advertises: the
-@@ -122,6 +125,10 @@ func init() {
+@@ -129,6 +132,10 @@ func init() {
  
  			ic.Meta.Exports[plugins.SnapshotterRootDir] = root
  			ic.Meta.Capabilities = append(ic.Meta.Capabilities, "rebase")
