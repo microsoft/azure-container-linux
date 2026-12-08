@@ -709,11 +709,12 @@ EOF
     # effect - it's active from the moment /usr is mounted, every boot.
     if [[ "${BOOTLOADER_MODE}" == "uki" ]]; then
         if [[ ! -f "${root_fs_dir}/usr/lib/systemd/system/tridentd.socket" ]]; then
-            die "tridentd.socket not found in image - trident RPM missing (trident is required for UKI-ACL)"
+            warn "RPM mode: tridentd.socket not found; building a single-slot UKI POC without runtime A/B switching"
+        else
+            info "RPM mode: Statically enabling tridentd.socket (via /usr .wants symlink)"
+            sudo mkdir -p "${root_fs_dir}/usr/lib/systemd/system/sockets.target.wants"
+            sudo ln -sf ../tridentd.socket "${root_fs_dir}/usr/lib/systemd/system/sockets.target.wants/tridentd.socket"
         fi
-        info "RPM mode: Statically enabling tridentd.socket (via /usr .wants symlink)"
-        sudo mkdir -p "${root_fs_dir}/usr/lib/systemd/system/sockets.target.wants"
-        sudo ln -sf ../tridentd.socket "${root_fs_dir}/usr/lib/systemd/system/sockets.target.wants/tridentd.socket"
     else
         info "RPM mode: Skipping tridentd.socket (trident is UKI-only)"
     fi
