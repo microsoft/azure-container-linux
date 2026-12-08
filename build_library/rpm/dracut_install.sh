@@ -120,13 +120,13 @@ _dracut_patch_bootengine_modules() {
             "# Required by s390x's z/VM installation" \
             'inst_multiple -o chccwdev vmur$'
         # Remove clevis symlink entries from the executable wrapper loop
-        sudo sed -i '/\/usr\/bin\/clevis\*,\\$/d' "${ignition_module_setup}"
-        sudo sed -i '/\/usr\/libexec\/clevis\*\\$/d' "${ignition_module_setup}"
+        sudo sed -i '/\/usr\/bin\/clevis\*,\\/d' "${ignition_module_setup}"
+        sudo sed -i '/\/usr\/libexec\/clevis\*\\/d' "${ignition_module_setup}"
         # TEMPORARY: Remove jose/luksmeta wrapper entries — these packages are not
         # currently shipped in ACL (Clevis/Tang disk encryption is not supported).
         # TODO: Re-enable when Clevis/Tang support is added back.
-        sudo sed -i '/\/usr\/bin\/jose,\\$/d' "${ignition_module_setup}"
-        sudo sed -i '/\/usr\/bin\/luksmeta,\\$/d' "${ignition_module_setup}"
+        sudo sed -i '/\/usr\/bin\/jose,\\/d' "${ignition_module_setup}"
+        sudo sed -i '/\/usr\/bin\/luksmeta,\\/d' "${ignition_module_setup}"
         # Fix trailing comma on systemd-reply-password (now last entry after removing clevis)
         sudo sed -i 's|/usr/lib/systemd/systemd-reply-password,\\|/usr/lib/systemd/systemd-reply-password\\|' "${ignition_module_setup}"
         # Replace /usr/bin/xfs_db and xfs_repair with /usr/sbin versions (Azure Linux path)
