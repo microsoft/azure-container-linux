@@ -30,7 +30,7 @@ ipe_validate_cmdline_controls() {
 }
 
 ipe_validate_usr_signature_assets() (
-    local mode="$1" esp_dir="$2" asset cmdline
+    local mode="$1" esp_dir="$2" asset cmdline cmdline_file
     [[ "${mode}" != required ]] || return 0
 
     # Include every UKI conversion may re-sign, not just the boot default.
@@ -48,16 +48,25 @@ ipe_validate_usr_signature_assets() (
             echo "Cannot inspect /usr signature state of non-regular EFI asset: ${asset}" >&2
             return 1
         }
-        cmdline="$(ukify inspect "${asset}" --json=short --section=.cmdline:text |
+        if ! cmdline="$(ukify inspect "${asset}" --json=short --section=.cmdline:text |
             jq -er '
                 if type != "object" then error("invalid EFI inspection")
                 elif has(".cmdline") then
                     .[".cmdline"].text | select(type == "string" and (contains("\u0000") | not))
                 else "" end
-            ')" || {
+            ')"; then
+            # The Flatcar SDK may carry an older ukify that cannot inspect
+            # EFI binaries produced by the AZL4 systemd toolchain.  Read the
+            # PE section directly instead; this check only needs its text.
+            cmdline_file="$(mktemp)"
+            if ! objcopy --dump-section ".cmdline=${cmdline_file}" "${asset}" >/dev/null 2>&1; then
+                rm -f "${cmdline_file}"
                 echo "Cannot inspect /usr signature state: ${asset}" >&2
                 return 1
-            }
+            fi
+            cmdline="$(tr -d '\0' < "${cmdline_file}")"
+            rm -f "${cmdline_file}"
+        fi
         # Keep this conservative scan syntax-agnostic for non-IPE images too.
         # Also catch signature option names split by systemd quote delimiters.
         cmdline="${cmdline//\"/}"
