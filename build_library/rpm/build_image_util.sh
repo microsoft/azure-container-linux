@@ -1453,10 +1453,16 @@ _configure_rsyslog_rpm() {
     local config="${root_fs_dir}/etc/rsyslog.conf"
 
     [[ -f "$config" ]] || die "RPM mode: missing rsyslog config: $config"
-    [[ $(sudo grep -c '^module(load="imjournal")' "$config") -eq 1 ]] ||
+    [[ $(sudo grep -c '^module(load="imjournal"' "$config") -eq 1 ]] ||
         die "RPM mode: unexpected imjournal config: $config"
 
-    sudo sed -i 's|^module(load="imjournal")|module(load="imjournal" StateFile="/var/lib/rsyslog/imjournal.state" PersistStateInterval="100")|' "$config"
+    if sudo grep -q '^module(load="imjournal")$' "$config"; then
+        sudo sed -i 's|^module(load="imjournal")|module(load="imjournal" StateFile="/var/lib/rsyslog/imjournal.state" PersistStateInterval="100")|' "$config"
+    elif [[ $(sudo grep -c 'StateFile="imjournal.state")' "$config") -eq 1 ]]; then
+        sudo sed -i 's|StateFile="imjournal.state")|StateFile="/var/lib/rsyslog/imjournal.state" PersistStateInterval="100")|' "$config"
+    else
+        die "RPM mode: unexpected imjournal state-file config: $config"
+    fi
     echo 'd /var/lib/rsyslog 0755 root root -' |
         sudo tee "${root_fs_dir}/usr/lib/tmpfiles.d/rsyslog.conf" > /dev/null
     sudo chmod 0644 "${root_fs_dir}/usr/lib/tmpfiles.d/rsyslog.conf"
