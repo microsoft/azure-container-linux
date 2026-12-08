@@ -721,6 +721,7 @@ uki_install_rpm
 # Mount the ESP and provision
 ESP_DIR=
 LOOP_DEV=
+ESP_LOOP_DEV=
 
 cleanup() {
     if [[ -d "${ESP_DIR}" ]]; then
@@ -728,6 +729,9 @@ cleanup() {
             sudo umount "${ESP_DIR}"
         fi
         rm -rf "${ESP_DIR}"
+    fi
+    if [[ -b "${ESP_LOOP_DEV}" ]]; then
+        sudo losetup --detach "${ESP_LOOP_DEV}"
     fi
     if [[ -b "${LOOP_DEV}" ]]; then
         sudo losetup --detach "${LOOP_DEV}"
@@ -746,9 +750,23 @@ for (( i=0; i<5; ++i )); do
         break
     fi
     warn "loopback device node ${LOOP_DEV}p1 still missing, reprobing..."
-    sudo blockdev --rereadpt "${LOOP_DEV}"
+    sudo blockdev --rereadpt "${LOOP_DEV}" || true
     sleep "$(bc <<<"scale=1; (2.0 ^ ${i}) / 2.0")"
 done
+if [[ -z ${MOUNTED} ]]; then
+    warn "UKI/RPM: partition node unavailable; mounting ESP through a direct offset loop"
+    read -r esp_start esp_size sector_size < <(
+        sudo sfdisk --json "${FLAGS_disk_image}" |
+            python3 -c 'import json, sys; table = json.load(sys.stdin)["partitiontable"]; part = table["partitions"][0]; print(part["start"], part["size"], table.get("sectorsize", 512))'
+    )
+    ESP_LOOP_DEV=$(sudo losetup --find --show \
+        --offset "$((esp_start * sector_size))" \
+        --sizelimit "$((esp_size * sector_size))" \
+        "${FLAGS_disk_image}")
+    if sudo mount -t vfat "${ESP_LOOP_DEV}" "${ESP_DIR}"; then
+        MOUNTED=x
+    fi
+fi
 if [[ -z ${MOUNTED} ]]; then
     failboat "${LOOP_DEV}p1 where art thou? udev has forsaken us!"
 fi
