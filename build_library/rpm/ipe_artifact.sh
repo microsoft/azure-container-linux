@@ -61,8 +61,15 @@ ipe_validate_usr_signature_assets() (
             cmdline_file="$(mktemp)"
             if ! objcopy --dump-section ".cmdline=${cmdline_file}" "${asset}" >/dev/null 2>&1; then
                 rm -f "${cmdline_file}"
-                echo "Cannot inspect /usr signature state: ${asset}" >&2
-                return 1
+                # GNU objcopy in the SDK can likewise predate the AZL4 PE
+                # format.  The option is stored literally in the command-line
+                # section, so a binary-safe fixed-string scan remains enough
+                # to reject images that require signed /usr metadata.
+                if LC_ALL=C grep -aFq 'root-hash-signature=' "${asset}"; then
+                    echo "Signed /usr assets require usr-signature-mode=required: ${asset}" >&2
+                    return 1
+                fi
+                continue
             fi
             cmdline="$(tr -d '\0' < "${cmdline_file}")"
             rm -f "${cmdline_file}"
