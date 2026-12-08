@@ -21,7 +21,9 @@ ln -sf /usr/bin/true "${rootfs}/usr/bin/eject"
 # package creation it needs to be /usr/lib. waagent uses the same function in
 # both cases, so mangle manually.
 mkdir -p "${rootfs}"/usr/lib/systemd/system
-cp -a "${rootfs}"/{etc,usr/lib}/systemd/system/.
+if [[ -d "${rootfs}/etc/systemd/system" ]]; then
+    cp -a "${rootfs}/etc/systemd/system/." "${rootfs}/usr/lib/systemd/system/"
+fi
 
 # Remove test stuff from python - it's quite large.
 for p in "${rootfs}"/usr/lib/python*; do
