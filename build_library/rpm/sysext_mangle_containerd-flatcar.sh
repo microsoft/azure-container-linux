@@ -45,10 +45,15 @@ else
   exit 1
 fi
 
-# Variant selected by tests that need the cgroupfs driver instead of systemd.
+# Azure Linux 4's minimal containerd 2.x config does not specify the runc
+# cgroup driver. ACL uses systemd cgroups by default, while tests also need a
+# cgroupfs variant, so add the option when the RPM config omits it.
 if ! grep -Eq '^[[:space:]]*SystemdCgroup[[:space:]]*=' "${acl_config}"; then
-  echo ">>> ERROR: $0: SystemdCgroup setting not found in ${acl_config}" >&2
-  exit 1
+  cat >> "${acl_config}" <<'EOF'
+
+[plugins."io.containerd.grpc.v1.cri".containerd.runtimes.runc.options]
+  SystemdCgroup = true
+EOF
 fi
 
 echo ">>> NOTICE: $0: generating cgroupfs containerd config"
