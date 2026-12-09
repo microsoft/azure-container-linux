@@ -29,7 +29,6 @@ Patch7:  CVE-2026-78669.patch
 Patch8:  CVE-2026-97032.patch
 Patch9:  CVE-2026-81870.patch
 Patch10: erofs-signed-dmverity.patch
-Patch11: cri-inherit-pod-mcs.patch
 Patch12: erofs-newest-referrer.patch
 Patch13: fsmount-selinux-context.patch
 Patch14: erofs-selinux-mount-devices.patch
