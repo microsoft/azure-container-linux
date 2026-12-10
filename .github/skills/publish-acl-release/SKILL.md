@@ -16,8 +16,9 @@ description: >
 
 Target repository: `microsoft/azure-container-linux`. Read the
 [maintainer guide](../../../acl/docs/github-releases.md) for invocation and
-approval examples. Ask the maintainer for the publisher pipeline run URL
-from the published image's release record; a version or ACL commit alone is
+approval examples. Ask the maintainer for the URL of the production publish
+run ([ACL-Publish-MCR-And-ACG](https://dev.azure.com/mariner-org/ACL/_build?definitionId=5425))
+that published the image; a version or ACL commit alone is
 not enough to identify a publication. Derive and verify the version and
 commit from the run rather than requiring them as inputs. This is a
 **two-phase workflow**:
@@ -25,10 +26,9 @@ prepare a reviewable Markdown file, then publish its reviewed contents after
 the user explicitly approves that file, version, baseline, and target commit.
 Creating a draft file is **not** approval to create a GitHub release. Never
 publish in the same turn that first presents the draft.
-Every published image version needs a GitHub Release, including builds that
-reuse an ACL source commit. An existing release at that commit does not cover
-a different image version. Notes must capture verified user-facing changes
-from both ACL source and build/publishing pipelines, not internal scaffolding.
+An existing release at the same ACL source commit does not cover a different
+image version. Notes must capture verified user-facing changes from both ACL
+source and build/publishing pipelines, not internal scaffolding.
 
 Use [`scripts/verify_release.py`](scripts/verify_release.py) for deterministic
 package comparison, RPM epoch/version normalization, multiversion handling,
@@ -50,13 +50,19 @@ the original prose is not proof of package contents or runtime behavior.
 
 ## 1. Pin the candidate and the last published baseline
 
+Prepare notes for every new stock ACL image version that reaches production.
+Do not wait for AKS or AgentBaker to use it. If the run published only
+companions or produced only signed files, stop. There is no new stock release.
+
 Start from the maintainer-provided publisher run URL. Read the run under the
 maintainer's authorized access; confirm its identity, successful publication,
 and associated published image record. Trace its AMD64 and ARM64 producer
-bundles and pinned shared release version. Resolve the ACL source ref from
+bundles and each architecture's pinned release version. Resolve the ACL source ref from
 the producer repository resource pins (step 2). A successful pipeline run
-alone does not prove that the images shipped; if the publication cannot be
-confirmed, stop and request the publication record. Retain the run URL and
+alone does not prove that the images shipped. Use the
+[production runbook](https://dev.azure.com/mariner-org/ACL/_git/acl-pipelines?path=/docs/runbooks/publish-production-release.md&version=GBmain)
+to make sure that both stock images are available. If the publication record is missing, stop.
+Retain the run URL and
 evidence only in the private review note. If a version or source ref was also
 supplied, check it against the pinned records; never silently substitute a
 different publication. Do not select solely by source SHA: different shipped
@@ -116,20 +122,21 @@ If several publications share that ACL commit, identify the intended image
 version or publication explicitly; ask the user if it is ambiguous. Never
 pick a publication solely because its source SHA matches an existing release.
 
-Use the **publisher's pinned shared release version** as the proposed GitHub
-release tag/name, not either architecture's producer build ID or ACG gallery
-version. Confirm it in the production publisher's version-calculation logs
-for **both** architectures and correlate it with the published image record.
-The producer bundles and ACG gallery versions may differ by architecture;
-record both versions as provenance, but do not require them to match or put
-either in the shared tag. When accessible, inspect `/etc/os-release` in the
+Read the pinned release version for each architecture from the publish run.
+Match both versions to the shipped images. If the pinned versions differ,
+stop before drafting, tagging, or publishing. Ask the release owner to resolve
+the difference. Do not select either version automatically.
+
+If the pinned versions match, use that version as the proposed GitHub tag.
+Do not use the publish run ID, a producer build ID, or a gallery version as
+the tag. Record both gallery versions in the private evidence note. They can differ.
+When accessible, inspect `/etc/os-release` in the
 published images and compare their `VERSION_ID`, `VERSION`, and `BUILD_ID`
-with the pinned release version. Do not infer image contents from pipeline
-variables. If the two pinned release versions disagree, publication or source
-provenance is unclear, or the observed image identity contradicts the
+with that architecture's pinned release version. Do not infer image contents
+from pipeline variables. If a pinned version cannot be confirmed, publication
+or source provenance is unclear, or the observed image identity contradicts the
 publisher, stop and resolve the discrepancy with the user before drafting
-or publishing. Never derive a release version from today's date or silently
-choose one architecture's version.
+or publishing. Never derive a release version from today's date.
 
 The previous and target published versions may resolve to the same ACL SHA.
 That is a valid empty ACL-source change range, not a reason to skip the
