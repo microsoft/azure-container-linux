@@ -177,6 +177,7 @@ build_standalone_sysext_images() {
             "IMAGE_VERSION=${IMAGE_VERSION:-}"
             "IMAGE_VERSION_ID=${IMAGE_VERSION_ID:-}"
             "IMAGE_BUILD_ID=${IMAGE_BUILD_ID:-}"
+            "PACKAGE_OPERATION=${PACKAGE_OPERATION:-report-and-remove}"
         )
     fi
 
@@ -223,6 +224,7 @@ build_standalone_sysext_images() {
         sudo "${build_sysext_env[@]}" "${SCRIPT_ROOT}/build_sysext" "${sysext_flags[@]}"
 
         # Move sysext artifacts to output directory
+        rm -rf -- "${output_dir}/${name}_package-reports"
         local to_move
         for to_move in "${built_sysext_dir}/${name}"*; do
             [[ -e "${to_move}" ]] && mv -f "${to_move}" "${output_dir}/${to_move##*/}"

@@ -159,6 +159,7 @@ cleanup() {
   rm -f "${BUILD_DIR}/.rpm-packages-explicit"
   rm -f "${BUILD_DIR}/.rpm-base-manifest.tmp" "${BUILD_DIR}/.rpm-all-manifest.tmp" "${BUILD_DIR}/.rpm-sysext-manifest.tmp" \
         "${BUILD_DIR}/.rpm-base.tmp" "${BUILD_DIR}/.rpm-all.tmp"
+  rm -rf -- "${BUILD_DIR}/.sysext-package-report-work"
 }
 
 # Set up trap to execute cleanup() on script exit
@@ -275,6 +276,12 @@ for package; do
   fi
 done
 
+if [[ "${PACKAGE_SOURCE_MODE}" == "RPM" ]]; then
+  report_and_remove_sysext_packages_rpm \
+      "${BUILD_DIR}/${FLAGS_install_root_basename}" "${SYSEXTNAME}" "${BUILD_DIR}/.rpm-base.tmp" ||
+    die "Failed to report or remove ${SYSEXTNAME} packages"
+fi
+
 # Pins mksquashfs timestamps and the package manifest's created field to one
 # value per image build. os-release is rewritten on every build, so this is the
 # build's stamp time rather than a fixed epoch. Split from the export so set -e
@@ -287,6 +294,8 @@ umount "${BUILD_DIR}/${FLAGS_install_root_basename}"
 umount "${BUILD_DIR}/fs-root"
 
 if [[ "${PACKAGE_SOURCE_MODE}" == "RPM" ]]; then
+  validate_sysext_whiteouts_rpm "${BUILD_DIR}/${FLAGS_install_root_basename}" "${SYSEXTNAME}" ||
+    die "Invalid overlay deletions in ${SYSEXTNAME}"
   # Manglers may preserve /etc under /usr, so remove build-only repo config
   # from the unmounted upperdir before mangling. Validation restages it later.
   rm -f "${BUILD_DIR}/${FLAGS_install_root_basename}/etc/yum.repos.d/fasttrack-preview.repo"

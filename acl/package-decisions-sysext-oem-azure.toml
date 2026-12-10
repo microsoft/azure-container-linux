@@ -1,0 +1,121 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+#
+# Applies only to RPMs added by oem-azure, not packages inherited from its base.
+# Validate against the combined base/OEM RPM graph before filesystem mangling.
+
+["bc"]
+decision = "remove-top-level"
+reason = "Calculator commands; no required Azure guest-service caller is identified."
+
+["bison"]
+decision = "remove-top-level"
+reason = "Parser generator used to build software, not run Azure guest services."
+
+["flex"]
+decision = "remove-top-level"
+reason = "Lexer generator used to build software, not run Azure guest services."
+
+["make"]
+decision = "remove-top-level"
+reason = "Build orchestration belongs in a development container, not the Azure guest-service extension."
+
+["gettext"]
+decision = "remove-dependency"
+reason = "Provides libtextstyle for the removed bison package; no retained OEM RPM requires it."
+
+["m4"]
+decision = "remove-dependency"
+reason = "Macro processor required by the removed bison and flex packages."
+
+["libgomp"]
+decision = "remove-dependency"
+reason = "OpenMP runtime pulled in by the removed gettext package."
+
+["WALinuxAgent"]
+decision = "keep"
+reason = "Azure guest agent provides VM provisioning integration and Azure VM-extension management."
+
+["walinuxagent-acl-config"]
+decision = "keep"
+reason = "ACL-specific guest-agent configuration."
+
+["python3"]
+decision = "keep"
+reason = "Interpreter required by WALinuxAgent and its Python dependencies."
+
+["python3-libs"]
+decision = "keep"
+reason = "Python standard library and runtime required by WALinuxAgent."
+
+["python3-distro"]
+decision = "keep"
+reason = "Distribution identification required by WALinuxAgent."
+
+["python3-pyasn1"]
+decision = "keep"
+reason = "ASN.1 support required by WALinuxAgent."
+
+["python3-urllib3"]
+decision = "keep"
+reason = "HTTP support explicitly selected by the Azure OEM recipe."
+
+["python3-setuptools"]
+decision = "keep"
+reason = "Preserve the Python packaging interface until Azure guest-agent and VM-extension compatibility without it is validated."
+
+["gdbm"]
+decision = "keep"
+reason = "Shared libraries required by the OEM python3-libs RPM; base-image removal does not apply to this consumer."
+
+["chrony"]
+decision = "keep"
+reason = "Azure time synchronization, including the Hyper-V PTP configuration."
+
+["hyperv-daemons"]
+decision = "keep"
+reason = "Selects the Hyper-V guest integration daemons."
+
+["hyperv-daemons-license"]
+decision = "keep"
+reason = "License required by the Hyper-V daemon RPMs."
+
+["hypervfcopyd"]
+decision = "keep"
+reason = "Hyper-V host-to-guest file-copy integration."
+
+["hypervkvpd"]
+decision = "keep"
+reason = "Hyper-V host/guest key-value exchange."
+
+["hypervvssd"]
+decision = "keep"
+reason = "Hyper-V snapshot/backup integration."
+
+["inotify-tools"]
+decision = "keep"
+reason = "Filesystem notification commands explicitly selected by the Azure OEM recipe."
+
+["oras"]
+decision = "keep"
+reason = "OCI artifact client explicitly shipped for downloading system extensions."
+
+["blobfuse2"]
+decision = "keep"
+reason = "Preserve the explicitly selected Azure Blob storage filesystem interface."
+
+["fuse"]
+decision = "keep"
+reason = "Preserve the FUSE 2 interface explicitly selected by the Azure guest-agent catalog mapping."
+
+["fuse3"]
+decision = "keep"
+reason = "FUSE 3 mount helpers required by blobfuse2."
+
+["fuse3-libs"]
+decision = "keep"
+reason = "FUSE 3 shared library required by blobfuse2 and the mount helpers."
+
+["fuse-common"]
+decision = "keep"
+reason = "Common FUSE configuration required by fuse3."
