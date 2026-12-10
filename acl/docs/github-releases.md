@@ -1,22 +1,23 @@
 # GitHub releases for Azure Container Linux
 
 The [publish-acl-release skill](../../.github/skills/publish-acl-release/SKILL.md)
-helps a maintainer draft and publish a GitHub Release after a new ACL **image
-version** is published to production for AKS to use. The skill asks you to
-confirm this before it starts. A new image version still needs a release when
-it reuses an earlier ACL source commit. The skill is a review procedure, not an
-automatic release workflow: it does not publish on merge or on a schedule.
+helps a maintainer prepare release notes for every new stock ACL image version that reaches production.
+Do not wait for AKS or AgentBaker to use the image. A new version needs notes
+even if it uses the same source commit as an earlier version. A run that
+publishes only companion images does not need a stock GitHub Release.
 
 ## Before starting
 
 - Copy the URL of the production publish run that published the image, from the
   [ACL-Publish-MCR-And-ACG pipeline](https://dev.azure.com/mariner-org/ACL/_build?definitionId=5425).
-  That run is the release record: production publish runs, and the
-  `acl-analyze-build` run that triggered them, are kept for 10 years. Supply
-  the link to the skill; it resolves the image version
-  and ACL source commit from the run and its linked producer records. You
-  need not provide both manually. Identify the intended release branch if
+  Give that URL to the skill. It uses the publish run and the linked producer
+  runs to find the image version and the ACL source commit. Make sure that
+  those records are still available. Identify the intended release branch if
   the records cannot establish it.
+- Compare the pinned release versions for AMD64 and ARM64. If they differ, stop
+  before drafting or publishing. Ask the release owner to resolve the difference.
+  Producer build IDs and gallery version IDs can differ even when the pinned release versions match.
+  If the pinned versions match, use that version as the proposed GitHub tag.
 - Have access to the exact AMD64 and ARM64 build/publisher records and
   shipped-image artifacts, including package os-manifests where available.
   Keep restricted build evidence outside this public repository.
@@ -37,11 +38,9 @@ Ask a Copilot agent with this repository checked out:
 > note outside the repository and show me both for review.
 
 The publisher run URL belongs in the private evidence note, **not** in the
-public release body. A successful run by itself is not proof of publication;
-if the agent cannot confirm the shipped record, run acl-pipelines'
-[`scripts/publish/verify-release.sh`](https://dev.azure.com/mariner-org/ACL/_git/acl-pipelines?path=/scripts/publish/verify-release.sh&version=GBmain)
-with the publish run's build ID, which checks that its MCR and ACG versions
-are live, and provide that result for review rather than guessing.
+public release body. A successful run alone does not prove that the images shipped.
+Use the [production runbook](https://dev.azure.com/mariner-org/ACL/_git/acl-pipelines?path=/docs/runbooks/publish-production-release.md&version=GBmain)
+to make sure that both stock images are available. If the evidence is missing, stop.
 The agent verifies the publication, source pins, version, last shipped
 baseline, and package evidence before drafting. If there is no established
 shipped baseline, choose one explicitly or approve an **initial release**

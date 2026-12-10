@@ -52,8 +52,8 @@ Ordinary development PRs should target `aclmain`.
   [ACL release-validation guidance](https://dev.azure.com/mariner-org/ACL/_git/acl-pipelines?path=/docs/releases/README.md&version=GBmain)
   and its [detailed reference](https://dev.azure.com/mariner-org/ACL/_git/acl-pipelines?path=/.github/skills/acl-release-validation/REFERENCE.md&version=GBmain).
   Compare the exact candidate with the release control, including downstream
-  evidence. Record released versions as
-  [GitHub Releases](../github-releases.md).
+  evidence. After publication, record every new production stock image version
+  as a [GitHub Release](../github-releases.md).
   The linked examples describe `release/3.0`; for another branch, establish
   its control and requirements with the release owner.
 

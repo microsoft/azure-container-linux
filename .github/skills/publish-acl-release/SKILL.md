@@ -50,19 +50,19 @@ the original prose is not proof of package contents or runtime behavior.
 
 ## 1. Pin the candidate and the last published baseline
 
-First, ask the maintainer to confirm that this publish run put a new ACL
-version into production for AKS to use. If they don't confirm it, stop: this
-skill is only for those releases.
+Prepare notes for every new stock ACL image version that reaches production.
+Do not wait for AKS or AgentBaker to use it. If the run published only
+companions or produced only signed files, stop. There is no new stock release.
 
 Start from the maintainer-provided publisher run URL. Read the run under the
 maintainer's authorized access; confirm its identity, successful publication,
 and associated published image record. Trace its AMD64 and ARM64 producer
 bundles and each architecture's pinned release version. Resolve the ACL source ref from
 the producer repository resource pins (step 2). A successful pipeline run
-alone does not prove that the images shipped. acl-pipelines'
-[`scripts/publish/verify-release.sh`](https://dev.azure.com/mariner-org/ACL/_git/acl-pipelines?path=/scripts/publish/verify-release.sh&version=GBmain)
-checks that a publish run's MCR and ACG versions are live; if the publication
-cannot be confirmed, stop and request the publication record. Retain the run URL and
+alone does not prove that the images shipped. Use the
+[production runbook](https://dev.azure.com/mariner-org/ACL/_git/acl-pipelines?path=/docs/runbooks/publish-production-release.md&version=GBmain)
+to make sure that both stock images are available. If the publication record is missing, stop.
+Retain the run URL and
 evidence only in the private review note. If a version or source ref was also
 supplied, check it against the pinned records; never silently substitute a
 different publication. Do not select solely by source SHA: different shipped
@@ -122,25 +122,21 @@ If several publications share that ACL commit, identify the intended image
 version or publication explicitly; ask the user if it is ambiguous. Never
 pick a publication solely because its source SHA matches an existing release.
 
-The publisher pins one release version **per architecture**. Each
-architecture's date comes from its own producer build, so the AMD64 and ARM64
-versions usually match but can legitimately differ. Use the **AMD64 pinned
-release version** as the proposed GitHub release tag/name (it is also the
-unsuffixed MCR tag), not either architecture's producer build ID or ACG
-gallery version. Confirm each version in the production publisher's
-version-calculation log for its architecture and correlate both with the
-published image record. If the ARM64 version differs, name both versions in
-the release body; a difference alone is not a discrepancy.
-The producer bundles and ACG gallery versions may differ by architecture;
-record both versions as provenance, but do not require them to match or put
-either in the tag. When accessible, inspect `/etc/os-release` in the
+Read the pinned release version for each architecture from the publish run.
+Match both versions to the shipped images. If the pinned versions differ,
+stop before drafting, tagging, or publishing. Ask the release owner to resolve
+the difference. Do not select either version automatically.
+
+If the pinned versions match, use that version as the proposed GitHub tag.
+Do not use the publish run ID, a producer build ID, or a gallery version as
+the tag. Record both gallery versions in the private evidence note. They can differ.
+When accessible, inspect `/etc/os-release` in the
 published images and compare their `VERSION_ID`, `VERSION`, and `BUILD_ID`
 with that architecture's pinned release version. Do not infer image contents
 from pipeline variables. If a pinned version cannot be confirmed, publication
 or source provenance is unclear, or the observed image identity contradicts the
 publisher, stop and resolve the discrepancy with the user before drafting
-or publishing. Never derive a release version from today's date, and never
-omit the ARM64 version when it differs.
+or publishing. Never derive a release version from today's date.
 
 The previous and target published versions may resolve to the same ACL SHA.
 That is a valid empty ACL-source change range, not a reason to skip the
@@ -509,7 +505,6 @@ qualifies):
 
 This release compares the published <version> Azure image builds with the
 preceding shipped [Azure Container Linux <previous-version>](<public-release-URL>).
-<Only when ARM64's pinned version differs: "The ARM64 image is <arm64-version>.">
 The [ACL source range](<public-compare-URL>) contains <commit-count> commits.
 Package comparison scope and evidence are described under Packages.
 
