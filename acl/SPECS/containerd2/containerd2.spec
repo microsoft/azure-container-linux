@@ -7,7 +7,7 @@
 Summary: Industry-standard container runtime
 Name: %{upstream_name}2
 Version: 2.3.8
-Release: 4%{?dist}
+Release: 5%{?dist}
 License: ASL 2.0
 Group: Tools/Container
 URL: https://www.containerd.io
@@ -24,6 +24,8 @@ Patch2:  fix-TestCgroupNamespace-cgroupv1.patch
 Patch3: erofs-dmverity-referrers.patch
 Patch4: cri-inherit-pod-mcs.patch
 Patch5: fsmount-selinux-context.patch
+Patch6: explicit-mount-label-precedence.patch
+Patch7: erofs-selinux-mount-devices.patch
 
 %{?systemd_requires}
 
@@ -104,6 +106,10 @@ fi
 %dir /opt/containerd/lib
 
 %changelog
+* Thu Dec 10 2026 Sean Dougherty <sdougherty@microsoft.com> - 2.3.8-5
+- Give explicit SELinux mount labels precedence over snapshotter defaults.
+- Isolate EROFS dm-verity devices by SELinux mount label.
+
 * Thu Dec 10 2026 Sean Dougherty <sdougherty@microsoft.com> - 2.3.8-4
 - Strip legacy quotes from SELinux context values before passing them to fsconfig.
 - Keep the kernel mount regression test.
