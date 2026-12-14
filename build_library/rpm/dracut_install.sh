@@ -166,8 +166,12 @@ _dracut_patch_bootengine_modules() {
     # 1. /usr is not mounted (just initramfs tmpfs) - remount fails
     # 2. /usr is verity-protected - can't be made writable
     # Solution: Create /usr/lib/ignition without remounting - it's on initramfs tmpfs
+    #
+    # This only holds for Azure Linux 3.0 (systemd 255).  Since systemd 256,
+    # PID 1 mounts /usr read-only in the initrd (ProtectSystem=), so on later
+    # releases the script needs its remount to write to /usr and is left as is.
     local ignition_setup_script="${root_fs_dir}/usr/lib/dracut/modules.d/30ignition/ignition-setup.sh"
-    if [[ -f "${ignition_setup_script}" ]]; then
+    if [[ -f "${ignition_setup_script}" && "${AZL_RELEASEVER:-3.0}" == "3.0" ]]; then
         info "RPM mode: Patching ignition-setup.sh - remove remount (initramfs /usr is already writable)"
         # Remove the remount command - initramfs /usr is tmpfs and already writable
         # The mkdir will work on the initramfs tmpfs /usr
