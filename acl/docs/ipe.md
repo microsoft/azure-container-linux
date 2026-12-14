@@ -397,6 +397,10 @@ This event was for **the pod's copy**. Neither the path nor `dev="overlay"`
 alone tells you that. A host service can use an overlay, and a pod can mount
 a host file.
 
+For a worked example, see [Classify IPE audit denials on AKS](ipe-audit-example.md).
+It shows how to distinguish container layers, host scripts, system extensions
+and runtime-generated code, and when to leave the file's origin unknown.
+
 <details>
 <summary>Run the workload and file lookups for your event</summary>
 
