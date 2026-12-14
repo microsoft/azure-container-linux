@@ -114,7 +114,19 @@ packages:
   # container-selinux package and splits selinux-policy-targeted out of
   # selinux-policy; 3.0 bundles both into selinux-policy.
   # Retain the shared runtime tools selected by the base catalog.
-  sys-apps/systemd: systemd systemd-journal-remote polkit systemd-container bzip2 zstd libselinux-utils selinux-policy selinux-policy-targeted container-selinux policycoreutils ca-certificates irqbalance rsyslog
+  # systemd only recommends systemd-networkd and systemd-resolved and no
+  # other package of the 4.0 image requires them, so name them.  Without
+  # systemd-networkd dracut leaves bootengine's network modules out of the
+  # initrd and Ignition cannot reach the metadata service.
+  sys-apps/systemd: systemd systemd-networkd systemd-resolved systemd-journal-remote polkit systemd-container bzip2 zstd libselinux-utils selinux-policy selinux-policy-targeted container-selinux policycoreutils ca-certificates irqbalance rsyslog
+
+  # Azure Linux 4 follows Fedora: openssh no longer requires openssh-clients
+  # and openssh-server as it does on 3.0.
+  # was: openssh
+  net-misc/openssh:
+    - openssh
+    - openssh-clients
+    - openssh-server
 
   # Azure Linux 4 splits git into the perl porcelain (git) and the actual
   # binary (git-core).  git-core needs no perl, which the denylist strips
