@@ -7,7 +7,7 @@
 Summary: Industry-standard container runtime
 Name: %{upstream_name}2
 Version: 2.3.8
-Release: 3%{?dist}
+Release: 4%{?dist}
 License: ASL 2.0
 Group: Tools/Container
 URL: https://www.containerd.io
@@ -23,6 +23,7 @@ Patch1:  tardev-support.patch
 Patch2:  fix-TestCgroupNamespace-cgroupv1.patch
 Patch3: erofs-dmverity-referrers.patch
 Patch4: cri-inherit-pod-mcs.patch
+Patch5: fsmount-selinux-context.patch
 
 %{?systemd_requires}
 
@@ -103,6 +104,10 @@ fi
 %dir /opt/containerd/lib
 
 %changelog
+* Thu Dec 10 2026 Sean Dougherty <sdougherty@microsoft.com> - 2.3.8-4
+- Strip legacy quotes from SELinux context values before passing them to fsconfig.
+- Keep the kernel mount regression test.
+
 * Thu Dec 10 2026 Sean Dougherty <sdougherty@microsoft.com> - 2.3.8-3
 - Preserve pod MCS categories when a nonprivileged container overrides only its SELinux type.
 - Retain shared category reservations during container creation and sandbox recovery.
