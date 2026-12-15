@@ -1,6 +1,6 @@
 # Classify IPE audit denials on AKS
 
-**IPE logged 147,059 denials but did not block execution.** Both nodes
+**IPE logged 3,276,536 would-deny checks but did not block execution.** Both nodes
 had `active=1` and `enforce=0`. Every captured
 `DEFAULT op=EXECUTE action=DENY` record had a
 [matching syscall](ipe.md#did-the-operation-fail) with `success=yes`.
@@ -9,7 +9,7 @@ successfully.
 
 This snapshot covers two Azure Container Linux nodes running Kubernetes
 1.36.5 on AKS image `AKSAzureLinux-aclgen2TL-202612.02.0`. It starts at
-first boot (01:13:38 UTC) and ends at 02:01:28 UTC on December 15, 2026.
+first boot (01:13:38 UTC) and ends at 18:14:59 UTC on December 15, 2026.
 It counts native journal records (`_TRANSPORT=audit`), not kernel copies.
 The counts illustrate one workload mix, not expected rates for AKS.
 
@@ -24,13 +24,13 @@ Each record appears once in this table, grouped by the file IPE checked.
 
 | File source | Launch checks (`BPRM_CHECK`) | Executable mappings (`MMAP`) | Total |
 |---|---:|---:|---:|
-| [Container layers](#container-layers), matched | 19,729 | 39,450 | 59,179 |
-| [Container layers](#container-layers), probable | 0 | 58,251 | 58,251 |
-| [Host scripts and binaries](#host-scripts-and-binaries) | 9,281 | 90 | 9,371 |
-| [System extensions](#system-extensions) | 1,286 | 1,280 | 2,566 |
-| [Runtime-generated code](#runtime-generated-code) | 0 | 169 | 169 |
-| [Unconfirmed file source](#unconfirmed-file-source) | 3,158 | 14,365 | 17,523 |
-| **Total** | **33,454** | **113,605** | **147,059** |
+| [Container layers](#container-layers), matched | 480,961 | 961,914 | 1,442,875 |
+| [Container layers](#container-layers), probable | 0 | 1,456,946 | 1,456,946 |
+| [Host scripts and binaries](#host-scripts-and-binaries) | 241,394 | 1,172 | 242,566 |
+| [System extensions](#system-extensions) | 16,737 | 16,731 | 33,468 |
+| [Runtime-generated code](#runtime-generated-code) | 0 | 4,099 | 4,099 |
+| [Unconfirmed file source](#unconfirmed-file-source) | 19,766 | 76,816 | 96,582 |
+| **Total** | **758,858** | **2,517,678** | **3,276,536** |
 
 For example, one Gatekeeper audit process generated **eight records in
 about 50 milliseconds**. Linux checked `/usr/bin/manager` at launch, then
@@ -40,15 +40,15 @@ Counting all eight as failed launches would also be wrong.
 
 ## Which workloads were involved?
 
-Of 39 pods observed since boot, 14 accounted for **120,369 checks**.
-The remaining 26,690 checks were associated with host services or had no
+Of 60 pods observed since boot, 14 accounted for **2,874,835 checks**.
+The remaining 401,701 checks were associated with host services or had no
 identified caller. The table groups replicas by their Kubernetes controller.
 Node A and Node B are labels for this example. A dash means the workload
 wasn't observed on that node. Zero means no checks were attributed to it.
 
 | Workload | Would-deny checks | Node A | Node B | Containers (checks) | Why / evidence |
 |---|---:|---:|---:|---|---|
-| `azuresecuritylinuxagent` | **120,169** | 59,355 | 60,814 | `scheduled-events-watcher` (51,817), `azsecpack-disk-cleanup` (29,990), `azsecpack-cleanup-sidecar` (26,142), `init-package-installer` (8,456), `rsyslog-container` (2,385), `azsecd-container` (751), `mdsdmgr-container` (498), `init-mount-guard` (130), `init-rsyslog-copy-files` (0) | <ul><li>20,132 launch checks and 100,037 mappings.</li><li>Repeated `sleep`, `curl` and `cat` launches continued after initialization.</li><li>56,979 caller matches were inferred.</li></ul> |
+| `azuresecuritylinuxagent` | **2,874,635** | 1,423,226 | 1,451,409 | `scheduled-events-watcher` (1,380,380), `azsecpack-disk-cleanup` (780,911), `azsecpack-cleanup-sidecar` (688,034), `init-package-installer` (8,456), `azsecd-container` (6,205), `rsyslog-container` (6,009), `mdsdmgr-container` (4,382), `init-mount-guard` (258), `init-rsyslog-copy-files` (0) | <ul><li>478,370 launch checks and 2,396,265 mappings.</li><li>Repeated helper launches continued after initialization.</li><li>1,443,603 caller matches were inferred.</li></ul> |
 | `microsoft-defender-publisher-ds` | **64** | 32 | 32 | `microsoft-defender-publisher` (64), `old-file-cleaner` (0) | Two launch checks and 62 mappings. |
 | `azure-cns` | **56** | 28 | 28 | `cns-container` (40), `cni-telemetry-sidecar` (16), `cni-installer` (0), `telemetry-sidecar-init` (0) | Eight launch checks and 48 mappings. Eight caller matches were inferred. |
 | `microsoft-defender-collector-ds` | **32** | 16 | 16 | `microsoft-defender-low-level-collector` (16), `microsoft-defender-pod-collector` (16) | Four launch checks for `app` and 28 mappings. |
@@ -68,15 +68,32 @@ wasn't observed on that node. Zero means no checks were attributed to it.
 | `konnectivity-agent` | **0** | 0 | 0 | `konnectivity-agent` (0) | Signed dm-verity layers observed across a rollout. |
 | `konnectivity-agent-autoscaler` | **0** | - | 0 | `autoscaler` (0) | Signed dm-verity layers observed. |
 | `metrics-server` | **0** | 0 | 0 | `metrics-server`, `metrics-server-vpa` (both 0) | Signed dm-verity layers observed. One earlier pod was no longer present. |
-| Azure Security Linux Agent cleanup (two Jobs) | **0** | 0 | - | `stale-pod-cleanup` (0) | Both jobs exited before their mounts could be inspected. |
-| **Pod total** | **120,369** | **59,431** | **60,938** | | |
+| Azure Security Linux Agent cleanup (23 pods) | **0** | 0 | - | `stale-pod-cleanup` (0) | No root mounts survived for inspection. Job ownership was confirmed for 18 pods. |
+| **Pod total** | **2,874,835** | **1,423,302** | **1,451,533** | | |
 
 **Timing matters.** All 200 pod checks outside Azure Security Linux Agent
 occurred within the first minute of each container's creation. Of the
-agent's 120,169 checks, 13,655 occurred in that first minute and 106,514
+agent's 2,874,635 checks, 13,655 occurred in that first minute and 2,860,980
 occurred later. The minute is a reporting interval, not an IPE setting.
 For example, `init-package-installer` accounted for nine `jq` launch checks
 and nine mappings of `jq` per node, all in its first minute.
+
+### Why did the agent keep generating checks?
+
+Three containers accounted for **99.1% of the agent's checks**. Their
+observed layers used plain loop-backed EROFS, not signed dm-verity. Each
+new helper launch triggered checks of the executable and its mappings.
+
+- In a 15-minute period without inspectors, `scheduled-events-watcher`
+  launched `curl` and `sleep` about every two seconds on each node.
+  Across both nodes, each of 891 `curl` launches generated 19 checks
+  (one launch and 18 mappings). Each of 891 `sleep` launches generated four.
+- `azsecpack-disk-cleanup` repeatedly launched `sleep`, `cat`, `du` and
+  `find`. The `azsecpack-cleanup-sidecar` alone accounted for 169,722
+  `sleep` launch checks over the full snapshot.
+
+These records show repeated program launches, not retries caused by IPE
+blocking the programs.
 
 ## Container layers
 
@@ -94,8 +111,8 @@ alone identifies the mount.
   device, a matching inode and a launch by the same PID within the previous
   two seconds counted as **probable**, not confirmed. The process could
   have changed mount namespaces.
-- **Caller:** Control groups or time-checked process ancestry linked 63,382
-  checks to pods. The other 56,987 pod matches relied on mount devices or
+- **Caller:** Time-checked process ancestry linked 1,431,224 checks to
+  pods. The other 1,443,611 pod matches relied on mount devices or
   timing. Don't use a live process to explain an earlier event if it
   started after the event. PIDs can be reused.
 
@@ -129,10 +146,10 @@ verify those scripts.
 
 | Source | Records | File or command |
 |---|---:|---|
-| NPD plugins | 9,093 | `check_scheduledevent.sh` (2,608), `check_scheduledevent_consolidated.sh` (2,294), `check_preempt.sh` (2,292) and other health checks (1,899) |
-| CNI | 180 | `/opt/cni/bin/azure-vnet` (90 launch checks and 90 mappings) |
-| AKS telemetry | 96 | `service-execution-telemetry.sh` |
-| AKS log collection | 2 | `aks-log-collector.sh` |
+| NPD plugins | 238,476 | `check_scheduledevent.sh` (68,806), `check_scheduledevent_consolidated.sh` (60,705), `check_preempt.sh` (60,702) and other health checks (48,263) |
+| CNI | 2,344 | `/opt/cni/bin/azure-vnet` (1,172 launch checks and 1,172 mappings) |
+| AKS telemetry | 1,712 | `service-execution-telemetry.sh` |
+| AKS log collection | 34 | `aks-log-collector.sh` |
 
 ## System extensions
 
@@ -142,11 +159,11 @@ establish trust for files supplied by a separate extension.
 
 | Extension | Records | File or command |
 |---|---:|---|
-| `containerd` | 2,168 | `/usr/bin/runc` (1,738), `containerd-shim-runc-v2` (250), `mkfs.erofs` (158), `ctr` (22) |
+| `containerd` | 28,772 | `/usr/bin/runc` (26,352), `containerd-shim-runc-v2` (1,870), `ctr` (392), `mkfs.erofs` (158) |
+| `node-problem-detector-kubernetes` | 3,252 | `npd-log-counter` (3,246), `node-problem-detector` (4), `node-problem-detector-startup.sh` (2) |
+| `kubectl` | 812 | `kubectl` |
+| `oem-azure` | 456 | Python (444), `inotifywait` (8), `hypervkvpd` (4) |
 | `ig` | 162 | `ig` (160), `import_gadgets.sh` (2) |
-| `node-problem-detector-kubernetes` | 142 | `npd-log-counter` (136), `node-problem-detector` (4), `node-problem-detector-startup.sh` (2) |
-| `oem-azure` | 46 | Python (34), `inotifywait` (8), `hypervkvpd` (4) |
-| `kubectl` | 34 | `kubectl` |
 | `kubelet` | 8 | `kubelet` |
 | `node-exporter-kubernetes` | 6 | `node-exporter` (4), `node-exporter-startup.sh` (2) |
 | `aks-sysext`, `azure-acr-credential-provider` | 0 | Both were present, with no matched checks. |
@@ -154,7 +171,7 @@ establish trust for files supplied by a separate extension.
 ## Unconfirmed file source
 
 Leave a record unclassified when the evidence doesn't identify the backing
-file. For example, the 836 checks of `/runc` are **not** part of the 1,738
+file. For example, the 13,944 checks of `/runc` are **not** part of the 26,352
 sysext checks of `/usr/bin/runc`. Even the full path `/usr/bin/runc` had
 another 238 records without a confirmed backing device.
 
@@ -165,11 +182,11 @@ total.
 
 ## Runtime-generated code
 
-In 169 mappings, `comm="grep"` and `ipe_hook=MMAP` referred to
+In 4,099 mappings, `comm="grep"` and `ipe_hook=MMAP` referred to
 `/memfd:sljit (deleted)`, not the `grep` executable. This is consistent with
 a regular expression engine compiling a search pattern into machine code.
 Process ancestry linked two mappings to `rsyslog-container`. The other
-167 had no identified caller.
+4,097 had no identified caller.
 
 A [memory-backed file](https://man7.org/linux/man-pages/man2/memfd_create.2.html)
 can remain open without a directory entry. The `(deleted)` suffix does not
@@ -178,10 +195,12 @@ code generated later in memory.
 
 ## Coverage limits
 
-The first retained IPE records preceded the first observed container creation
-on both nodes. The kernel audit loss counters increased by five across the
-two nodes. Those counters cover all audit types, so the number of missing
-IPE records is unknown. Temporary node inspections overlapped 7,992 records;
-overlap doesn't establish that the inspections caused them. Fifteen container
-instances had no surviving root mount to inspect. Treat the counts as
-observations, not a complete inventory of what enforcement would block.
+- Retained audit coverage began about 17 seconds after each node booted,
+  before the first observed container creation. The kernel audit loss
+  counters increased by 30 across both nodes. These counters cover all
+  audit types, so the number of missing IPE records is unknown.
+- Temporary inspections overlapped 124,946 records. Overlap alone doesn't
+  establish that the inspections caused them.
+- When collection was delayed, retained journals covered the intervening
+  time, but later pod snapshots could miss short-lived workloads. For 36
+  container instances, no root mount survived for inspection.
