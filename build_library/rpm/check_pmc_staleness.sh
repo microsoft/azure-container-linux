@@ -128,6 +128,16 @@ for spec_file in "${SPECS_DIR}"/*/*.spec; do
     BASE_REL["${pkg}"]="${br}"
 done
 
+AZL_RELEASEVER="${AZL_RELEASEVER:-3.0}"
+release_overlay="${REPO_ROOT}/acl/packages.${AZL_RELEASEVER}.yaml"
+if [[ -f "${release_overlay}" ]]; then
+    while IFS= read -r skipped_pkg; do
+        [[ -n "${skipped_pkg}" ]] || continue
+        unset 'BASE_VER['"${skipped_pkg}"']' 'BASE_REL['"${skipped_pkg}"']'
+    done < <(sed -n 's/^[[:space:]]*-[[:space:]]*\([^[:space:]#]*\).*$/\1/p' \
+        "${release_overlay}")
+fi
+
 if [[ ${#BASE_VER[@]} -eq 0 ]]; then
     info "No packages with pmc_base tracking macros found."
     exit 0
@@ -142,8 +152,19 @@ info "=== PMC Staleness Check ==="
 declare -A UPSTREAM
 pkg_list="${!BASE_VER[*]}"
 
-PMC_BASE="https://packages.microsoft.com/azurelinux/3.0/prod/base/${ARCH}"
-PMC_EXTENDED="https://packages.microsoft.com/azurelinux/3.0/prod/extended/${ARCH}"
+if [[ -z "${AZL_REPO_CHANNEL:-}" ]]; then
+    case "${AZL_RELEASEVER}" in
+        4.0) AZL_REPO_CHANNEL="beta" ;;
+        *)   AZL_REPO_CHANNEL="prod" ;;
+    esac
+fi
+case "${AZL_RELEASEVER}" in
+    4.0) PMC_SECONDARY_REPO="microsoft" ;;
+    *)   PMC_SECONDARY_REPO="extended" ;;
+esac
+PMC_ROOT="https://packages.microsoft.com/azurelinux/${AZL_RELEASEVER}/${AZL_REPO_CHANNEL}"
+PMC_BASE="${PMC_ROOT}/base/${ARCH}"
+PMC_SECONDARY="${PMC_ROOT}/${PMC_SECONDARY_REPO}/${ARCH}"
 
 if [[ -n "${FASTTRACK_REPO_FILE:-}" ]]; then
     if [[ ! -f "${FASTTRACK_REPO_FILE}" ]]; then
@@ -158,17 +179,17 @@ if [[ -n "${FASTTRACK_REPO_FILE:-}" ]]; then
     fi
     info "Checking against fasttrack repo: ${FASTTRACK_URL}"
     info "  + PMC base: ${PMC_BASE}"
-    info "  + PMC extended: ${PMC_EXTENDED}"
+    info "  + PMC ${PMC_SECONDARY_REPO}: ${PMC_SECONDARY}"
     info "Querying for ${#BASE_VER[@]} packages..."
 
     dnf_output="$(timeout 120 "${DNF5_BIN}" repoquery \
         --repofrompath=fasttrack-check,${FASTTRACK_URL} \
         --repofrompath=pmc-base,${PMC_BASE} \
-        --repofrompath=pmc-extended,${PMC_EXTENDED} \
-        --repo=fasttrack-check --repo=pmc-base --repo=pmc-extended \
+        --repofrompath=pmc-secondary,${PMC_SECONDARY} \
+        --repo=fasttrack-check --repo=pmc-base --repo=pmc-secondary \
         --setopt=fasttrack-check.gpgcheck=0 \
         --setopt=pmc-base.gpgcheck=0 \
-        --setopt=pmc-extended.gpgcheck=0 \
+        --setopt=pmc-secondary.gpgcheck=0 \
         "${forcearch_args[@]}" \
         "${snapshot_args[@]}" \
         --available --latest-limit=1 \
@@ -178,15 +199,15 @@ else
     # Prod/dev build: check against PMC directly
     info "Checking against PMC (no fasttrack repo configured)"
     info "  base: ${PMC_BASE}"
-    info "  extended: ${PMC_EXTENDED}"
+    info "  ${PMC_SECONDARY_REPO}: ${PMC_SECONDARY}"
     info "Querying for ${#BASE_VER[@]} packages..."
 
     dnf_output="$(timeout 120 "${DNF5_BIN}" repoquery \
         --repofrompath=pmc-base,${PMC_BASE} \
-        --repofrompath=pmc-extended,${PMC_EXTENDED} \
-        --repo=pmc-base --repo=pmc-extended \
+        --repofrompath=pmc-secondary,${PMC_SECONDARY} \
+        --repo=pmc-base --repo=pmc-secondary \
         --setopt=pmc-base.gpgcheck=0 \
-        --setopt=pmc-extended.gpgcheck=0 \
+        --setopt=pmc-secondary.gpgcheck=0 \
         "${forcearch_args[@]}" \
         "${snapshot_args[@]}" \
         --available --latest-limit=1 \
@@ -231,8 +252,12 @@ for pkg in "${!BASE_VER[@]}"; do
     found="${UPSTREAM[${pkg}]+x}"
     set -u
     if [[ -z "${found}" ]]; then
-        error "Tracked package ${pkg} was not found in the target upstream repositories."
-        missing=$((missing + 1))
+        if [[ "${AZL_RELEASEVER}" == "3.0" ]]; then
+            error "Tracked package ${pkg} was not found in the target upstream repositories."
+            missing=$((missing + 1))
+        else
+            info "  ${pkg}: no Azure Linux ${AZL_RELEASEVER} upstream package; skipping comparison"
+        fi
     fi
 done
 if [[ ${missing} -gt 0 ]]; then
@@ -242,6 +267,10 @@ fi
 
 # Compare each tracked package against upstream
 for pkg in "${!BASE_VER[@]}"; do
+    set +u
+    found="${UPSTREAM[${pkg}]+x}"
+    set -u
+    [[ -n "${found}" ]] || continue
     base_ver="${BASE_VER[${pkg}]}"
     base_rel="${BASE_REL[${pkg}]}"
     set +u

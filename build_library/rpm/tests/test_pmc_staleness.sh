@@ -86,8 +86,36 @@ grep -Fxq -- '--forcearch=x86_64' "${work_dir}/dnf5-amd64-args" ||
     fail "AMD64 staleness query did not pass --forcearch=x86_64"
 grep -Fxq -- '--repofrompath=pmc-base,https://packages.microsoft.com/azurelinux/3.0/prod/base/x86_64' \
     "${work_dir}/dnf5-amd64-args" || fail "AMD64 staleness query used the wrong PMC repository"
+grep -Fxq -- '--repofrompath=pmc-secondary,https://packages.microsoft.com/azurelinux/3.0/prod/extended/x86_64' \
+    "${work_dir}/dnf5-amd64-args" || fail "AMD64 staleness query used the wrong PMC secondary repository"
 grep -Fxq -- '--queryformat=%{name}|%{epoch}:%{version}-%{release}\n' \
     "${work_dir}/dnf5-amd64-args" || fail "Staleness query did not request structured full EVR output"
+
+DNF5_ARGS_FILE="${work_dir}/dnf5-azl4-args" \
+DNF5_OUTPUT=$'containerd2|0:2.3.7-1.azl4\nselinux-policy|0:2.20240226-8.azl4' \
+DNF5_BIN="${work_dir}/bin/dnf5" \
+AZL_RELEASEVER=4.0 \
+AZL_REPO_CHANNEL=beta \
+BOARD=amd64-usr \
+bash "${CHECKER}" "${work_dir}/root" > "${work_dir}/azl4.log" 2>&1
+grep -Fxq -- '--repofrompath=pmc-base,https://packages.microsoft.com/azurelinux/4.0/beta/base/x86_64' \
+    "${work_dir}/dnf5-azl4-args" || fail "AZL 4 staleness query used the wrong PMC base repository"
+grep -Fxq -- '--repofrompath=pmc-secondary,https://packages.microsoft.com/azurelinux/4.0/beta/microsoft/x86_64' \
+    "${work_dir}/dnf5-azl4-args" || fail "AZL 4 staleness query used the wrong PMC secondary repository"
+if grep -Eq '^(Judy|libbsd|lksctp-tools|microcode_ctl|stress-ng)$' \
+    "${work_dir}/dnf5-azl4-args"; then
+    fail "AZL 4 staleness query included packages skipped by its release overlay"
+fi
+
+DNF5_ARGS_FILE="${work_dir}/dnf5-azl4-missing-args" \
+DNF5_OUTPUT='selinux-policy|0:2.20240226-8.azl4' \
+DNF5_BIN="${work_dir}/bin/dnf5" \
+AZL_RELEASEVER=4.0 \
+AZL_REPO_CHANNEL=beta \
+BOARD=amd64-usr \
+bash "${CHECKER}" "${work_dir}/root" > "${work_dir}/azl4-missing.log" 2>&1
+grep -Fq 'no Azure Linux 4.0 upstream package; skipping comparison' \
+    "${work_dir}/azl4-missing.log" || fail "AZL 4 missing package was not reported as release-specific"
 
 grep -Fxq 'containerd2|0:2.3.7-1.azl3' <<< "${amd64_output}" ||
     fail "containerd2 was not tracked under its macro-expanded RPM name"
