@@ -7,7 +7,7 @@
 Summary: Industry-standard container runtime
 Name: %{upstream_name}2
 Version: 2.3.8
-Release: 2%{?dist}
+Release: 3%{?dist}
 License: ASL 2.0
 Group: Tools/Container
 URL: https://www.containerd.io
@@ -22,6 +22,7 @@ Patch0:  multi-snapshotters-support.patch
 Patch1:  tardev-support.patch
 Patch2:  fix-TestCgroupNamespace-cgroupv1.patch
 Patch3: erofs-dmverity-referrers.patch
+Patch4: cri-inherit-pod-mcs.patch
 
 %{?systemd_requires}
 
@@ -102,6 +103,10 @@ fi
 %dir /opt/containerd/lib
 
 %changelog
+* Thu Dec 10 2026 Sean Dougherty <sdougherty@microsoft.com> - 2.3.8-3
+- Preserve pod MCS categories when a nonprivileged container overrides only its SELinux type.
+- Retain shared category reservations during container creation and sandbox recovery.
+
 * Tue Dec 08 2026 Dallas Delaney <dadelan@microsoft.com> - 2.3.8-2
 - Update signed EROFS referrer patch to include mapper race fixes and
   signature fallback to unsigned EROFS.
