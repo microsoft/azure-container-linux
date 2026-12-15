@@ -21,7 +21,8 @@ Source2: containerd.toml
 Patch0:  multi-snapshotters-support.patch
 Patch1:  tardev-support.patch
 Patch2:  fix-TestCgroupNamespace-cgroupv1.patch
-Patch3: erofs-dmverity-referrers.patch
+Patch10: erofs-signed-dmverity.patch
+Patch11: erofs-newest-referrer.patch
 
 %{?systemd_requires}
 
@@ -103,8 +104,7 @@ fi
 
 %changelog
 * Tue Dec 08 2026 Dallas Delaney <dadelan@microsoft.com> - 2.3.8-2
-- Update signed EROFS referrer patch to include mapper race fixes and
-  signature fallback to unsigned EROFS.
+- Rebase the existing signed EROFS patches onto containerd 2.3.8.
 
 * Thu Dec 03 2026 Kanishk Bansal <kanbansal@microsoft.com> - 2.3.8-1
 - Upgrade to 2.3.8 for CVE-2026-128085, CVE-2026-128086, CVE-2026-135844

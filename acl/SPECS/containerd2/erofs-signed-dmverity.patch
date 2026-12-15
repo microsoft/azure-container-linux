@@ -1,15 +1,5 @@
-Subject: [PATCH] erofs: integrate ACL dm-verity referrers
-
-Source: https://github.com/dallasd1/containerd
-Base: a20fdb6fc512bfc3ff1ec29f3d41ba1371ffe932
-Tip: d002b4b6a9e55c9216f0063e424aba3952c9bef9
-
-Production diff from Base to Tip, plus five existing EROFS test call-site
-updates for the changed mount helper signatures. Apply after the shared
-Azure Linux patches.
-
 diff --git a/client/container_opts.go b/client/container_opts.go
-index 79b03da2dc525ca55fee81df57fa2444bfb67215..61b8e5a0a7025c799f2ced63f1d654bac4c68bc1 100644
+index 79b03da2dc..61b8e5a0a7 100644
 --- a/client/container_opts.go
 +++ b/client/container_opts.go
 @@ -240,16 +240,33 @@ func WithSnapshotCleanup(ctx context.Context, client *Client, c containers.Conta
@@ -66,98 +56,28 @@ index 79b03da2dc525ca55fee81df57fa2444bfb67215..61b8e5a0a7025c799f2ced63f1d654ba
  		if err != nil {
  			return err
 diff --git a/core/images/usage/calculator.go b/core/images/usage/calculator.go
-index fd5493958a299c6e6056a802039fca9514bd8c1c..fa9d70617405e56220005c8f089d287b7d36856b 100644
+index fd5493958a..9a46bb4077 100644
 --- a/core/images/usage/calculator.go
 +++ b/core/images/usage/calculator.go
-@@ -26,6 +26,7 @@ import (
- 	"github.com/containerd/containerd/v2/core/snapshots"
- 	"github.com/containerd/errdefs"
- 	"github.com/containerd/platforms"
-+	"github.com/opencontainers/go-digest"
- 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
- 
- 	"golang.org/x/sync/semaphore"
-@@ -122,24 +123,39 @@ func CalculateImageUsage(ctx context.Context, i images.Image, provider content.I
- 				}
- 
- 				if config.snapshots != nil {
--					for k, v := range info.Labels {
--						const prefix = "containerd.io/gc.ref.snapshot."
--						if !strings.HasPrefix(k, prefix) {
--							continue
-+					labelSets := []map[string]string{info.Labels}
-+					if referrer := info.Labels["containerd.io/gc.ref.content.dmverity"]; referrer != "" {
-+						retained, err := provider.Info(ctx, digest.Digest(referrer))
-+						if err != nil {
-+							return nil, err
+@@ -128,7 +128,12 @@ func CalculateImageUsage(ctx context.Context, i images.Image, provider content.I
+ 							continue
  						}
-+						labelSets = append(labelSets, retained.Labels)
-+					}
-+					for _, labels := range labelSets {
-+						for k, v := range labels {
-+							const prefix = "containerd.io/gc.ref.snapshot."
-+							if !strings.HasPrefix(k, prefix) {
-+								continue
-+							}
  
 -						sn := config.snapshots(k[len(prefix):])
--						if sn == nil {
--							continue
--						}
-+							// Snapshotter names can now be in the form of <snapshotter>/<snapshot>. For example, "erofs/dmverity".
-+							snapshotterName := k[len(prefix):]
-+							if separator := strings.IndexByte(snapshotterName, '/'); separator >= 0 {
-+								snapshotterName = snapshotterName[:separator]
-+							}
-+							sn := config.snapshots(snapshotterName)
-+							if sn == nil {
-+								continue
-+							}
- 
--						u, err := sn.Usage(ctx, v)
--						if err != nil {
--							if !errdefs.IsNotFound(err) && !errdefs.IsInvalidArgument(err) {
--								return nil, err
-+							u, err := sn.Usage(ctx, v)
-+							if err != nil {
-+								if !errdefs.IsNotFound(err) && !errdefs.IsInvalidArgument(err) {
-+									return nil, err
-+								}
-+							} else {
-+								usage += u.Size
- 							}
--						} else {
--							usage += u.Size
++						// Snapshotter names can now be in the form of <snapshotter>/<snapshot>. For example, "erofs/dmverity".
++						snapshotterName := k[len(prefix):]
++						if separator := strings.IndexByte(snapshotterName, '/'); separator >= 0 {
++							snapshotterName = snapshotterName[:separator]
++						}
++						sn := config.snapshots(snapshotterName)
+ 						if sn == nil {
+ 							continue
  						}
- 					}
- 				}
-diff --git a/core/remotes/docker/referrers.go b/core/remotes/docker/referrers.go
-index 503f06d72c3ee5bf4a8d6b752a21a7982e20589f..7a21660b0b3c136d9d0dcff0b794b284302aacb3 100644
---- a/core/remotes/docker/referrers.go
-+++ b/core/remotes/docker/referrers.go
-@@ -138,8 +138,7 @@ func (r dockerFetcher) openReferrers(ctx context.Context, dgst digest.Digest, co
- 		rc, cl, err := r.open(ctx, req, mediaType, 0, i == len(fallbackHosts)-1)
- 		if err != nil {
- 			if errdefs.IsNotFound(err) {
--				// Equivalent to empty referrers list
--				firstErr = err
-+				// A missing fallback tag must not mask a discovery error.
- 				break
- 			}
- 			log.G(ctx).WithError(err).WithField("host", host.Host).Debug("error fetching referrers via fallback")
 diff --git a/core/snapshots/snapshotter.go b/core/snapshots/snapshotter.go
-index 5cae7aae3743869888c869bb44d8f8afefa6252c..f2e99c12387bff2f45a6dd8595f882b1c3e6792c 100644
+index 5cae7aae37..1d410acb4d 100644
 --- a/core/snapshots/snapshotter.go
 +++ b/core/snapshots/snapshotter.go
-@@ -24,6 +24,7 @@ import (
- 	"time"
- 
- 	"github.com/containerd/containerd/v2/core/mount"
-+	"github.com/opencontainers/go-digest"
- )
- 
- const (
-@@ -115,6 +116,16 @@ type Info struct {
+@@ -115,6 +115,15 @@ type Info struct {
  	Updated time.Time         // Last update time
  }
  
@@ -166,7 +86,6 @@ index 5cae7aae3743869888c869bb44d8f8afefa6252c..f2e99c12387bff2f45a6dd8595f882b1
 +type LayerPreparation struct {
 +	Key              string
 +	GCQualifier      string
-+	GCContent        digest.Digest // Defaults to the image config when empty.
 +	Labels           map[string]string
 +	ValidateExisting func(Info) error
 +}
@@ -174,7 +93,7 @@ index 5cae7aae3743869888c869bb44d8f8afefa6252c..f2e99c12387bff2f45a6dd8595f882b1
  // Usage defines statistics for disk resources consumed by the snapshot.
  //
  // These resources only include the resources consumed by the snapshot itself
-@@ -395,6 +406,16 @@ func FilterInheritedLabels(labels map[string]string) map[string]string {
+@@ -395,6 +404,16 @@ func FilterInheritedLabels(labels map[string]string) map[string]string {
  	return filtered
  }
  
@@ -192,7 +111,7 @@ index 5cae7aae3743869888c869bb44d8f8afefa6252c..f2e99c12387bff2f45a6dd8595f882b1
  func WithParent(parent string) Opt {
  	return func(info *Info) error {
 diff --git a/core/transfer/local/pull.go b/core/transfer/local/pull.go
-index 712e81e20c17366c75685fa32084a7ef85843c93..e991384af4766b01ac75bef63eb76534d1a9af02 100644
+index 712e81e20c..cd7137ca60 100644
 --- a/core/transfer/local/pull.go
 +++ b/core/transfer/local/pull.go
 @@ -189,6 +189,7 @@ func (ts *localTransferService) pull(ctx context.Context, ir transfer.ImageFetch
@@ -211,7 +130,7 @@ index 712e81e20c17366c75685fa32084a7ef85843c93..e991384af4766b01ac75bef63eb76534
  				} else {
  					log.G(ctx).WithFields(log.Fields{
  						"platform":    platforms.FormatAll(u.Platform),
-@@ -229,10 +231,24 @@ func (ts *localTransferService) pull(ctx context.Context, ir transfer.ImageFetch
+@@ -229,10 +231,22 @@ func (ts *localTransferService) pull(ctx context.Context, ir transfer.ImageFetch
  			if err != nil {
  				return fmt.Errorf("unable to initialize unpacker: %w", err)
  			}
@@ -219,16 +138,14 @@ index 712e81e20c17366c75685fa32084a7ef85843c93..e991384af4766b01ac75bef63eb76534
  		}
  	}
  
-+	var finishPull func(context.Context) error
 +	if ts.config.PullHandlerWrapper != nil {
-+		wrapper, finish, err := ts.config.PullHandlerWrapper(ctx, fetcher, store, unpacker != nil, matchedPlatforms)
++		wrapper, err := ts.config.PullHandlerWrapper(ctx, fetcher, store, unpacker != nil, matchedPlatforms)
 +		if err != nil {
 +			return fmt.Errorf("create pull handler wrapper: %w", err)
 +		}
 +		if wrapper != nil {
 +			handler = wrapper(handler)
 +		}
-+		finishPull = finish
 +	}
 +	if unpacker != nil {
 +		handler = unpacker.Unpack(handler)
@@ -237,20 +154,8 @@ index 712e81e20c17366c75685fa32084a7ef85843c93..e991384af4766b01ac75bef63eb76534
  	if err := images.Dispatch(ctx, handler, nil, desc); err != nil {
  		if unpacker != nil {
  			// wait for unpacker to cleanup
-@@ -261,6 +277,11 @@ func (ts *localTransferService) pull(ctx context.Context, ir transfer.ImageFetch
- 	if err != nil {
- 		return err
- 	}
-+	if finishPull != nil {
-+		if err := finishPull(ctx); err != nil {
-+			return err
-+		}
-+	}
- 
- 	if tops.Progress != nil {
- 		for _, img := range imgs {
 diff --git a/core/transfer/local/transfer.go b/core/transfer/local/transfer.go
-index 568d993a03cadfcc29a5cbe87aef28980294309c..322fadc2a59d34af07a3e76aee2424dd8ea56ff8 100644
+index 568d993a03..06669be9dd 100644
 --- a/core/transfer/local/transfer.go
 +++ b/core/transfer/local/transfer.go
 @@ -30,6 +30,7 @@ import (
@@ -266,25 +171,22 @@ index 568d993a03cadfcc29a5cbe87aef28980294309c..322fadc2a59d34af07a3e76aee2424dd
  	// RegistryConfigPath is a path to the root directory containing registry-specific configurations
  	RegistryConfigPath string
 +
-+	// PullHandlerWrapper may wrap dispatch and return a success callback run before releasing the pull lease.
-+	PullHandlerWrapper func(context.Context, remotes.Fetcher, content.Store, bool, []unpack.Platform) (func(images.Handler) images.Handler, func(context.Context) error, error)
++	// PullHandlerWrapper creates an optional handler wrapper for each pull before the unpacker wraps the handler.
++	PullHandlerWrapper func(context.Context, remotes.Fetcher, content.Store, bool, []unpack.Platform) (func(images.Handler) images.Handler, error)
  }
 diff --git a/core/unpack/unpacker.go b/core/unpack/unpacker.go
-index c3ef0331aadb1c6872284c56e5eada2405758fd2..73fe52177102e471bd5c15b331cb8d463a3cc9b9 100644
+index c3ef0331aa..68a58d6da1 100644
 --- a/core/unpack/unpacker.go
 +++ b/core/unpack/unpacker.go
-@@ -23,8 +23,10 @@ import (
- 	"encoding/json"
- 	"errors"
+@@ -25,6 +25,7 @@ import (
  	"fmt"
-+	"maps"
  	"slices"
  	"strconv"
 +	"strings"
  	"sync"
  	"sync/atomic"
  	"time"
-@@ -84,6 +86,11 @@ type Platform struct {
+@@ -84,6 +85,11 @@ type Platform struct {
  	Applier   diff.Applier
  	ApplyOpts []diff.ApplyOpt
  
@@ -296,7 +198,7 @@ index c3ef0331aadb1c6872284c56e5eada2405758fd2..73fe52177102e471bd5c15b331cb8d46
  	// ConfigType is the supported config type to be considered for unpacking
  	// Defaults to OCI image config
  	ConfigType string
-@@ -203,10 +210,11 @@ func (u *Unpacker) Unpack(h images.Handler) images.Handler {
+@@ -203,10 +209,11 @@ func (u *Unpacker) Unpack(h images.Handler) images.Handler {
  		// and so identical configs), which is why one digest can hold the
  		// layers of several manifests.
  		queuedLayers = map[digest.Digest][][]ocispec.Descriptor{}
@@ -312,7 +214,7 @@ index c3ef0331aadb1c6872284c56e5eada2405758fd2..73fe52177102e471bd5c15b331cb8d46
  	)
  
  	var layerTypes map[string]bool
-@@ -277,34 +285,82 @@ func (u *Unpacker) Unpack(h images.Handler) images.Handler {
+@@ -277,34 +284,83 @@ func (u *Unpacker) Unpack(h images.Handler) images.Handler {
  			lock.Lock()
  			queued := queuedLayers[desc.Digest]
  			delete(queuedLayers, desc.Digest)
@@ -415,6 +317,7 @@ index c3ef0331aadb1c6872284c56e5eada2405758fd2..73fe52177102e471bd5c15b331cb8d46
  			}
 -			for _, layers := range queued {
 +			for _, layers := range toFetch {
++				layers := layers
  				u.eg.Go(func() error {
  					return u.fetch(u.ctx, h, layers, nil)
  				})
@@ -427,7 +330,7 @@ index c3ef0331aadb1c6872284c56e5eada2405758fd2..73fe52177102e471bd5c15b331cb8d46
  	if labels == nil {
  		labels = make(map[string]string)
  	}
-@@ -357,54 +413,124 @@ func layerSnapshotLabels(annotations map[string]string) map[string]string {
+@@ -357,54 +413,121 @@ func layerSnapshotLabels(annotations map[string]string) map[string]string {
  	return labels
  }
  
@@ -532,10 +435,7 @@ index c3ef0331aadb1c6872284c56e5eada2405758fd2..73fe52177102e471bd5c15b331cb8d46
 +		b.WriteByte(0)
 +	}
 +	if len(preparations) > 0 {
-+		top := preparations[len(preparations)-1]
-+		b.WriteString(top.GCQualifier)
-+		b.WriteByte(0)
-+		b.WriteString(top.GCContent.String())
++		b.WriteString(preparations[len(preparations)-1].GCQualifier)
 +	}
 +	return b.String()
 +}
@@ -579,7 +479,7 @@ index c3ef0331aadb1c6872284c56e5eada2405758fd2..73fe52177102e471bd5c15b331cb8d46
  
  	var (
  		sn = unpack.Snapshotter
-@@ -423,11 +549,6 @@ func (u *Unpacker) unpack(
+@@ -423,11 +546,6 @@ func (u *Unpacker) unpack(
  	ctx, cancel := context.WithCancel(ctx)
  	defer cancel()
  
@@ -591,7 +491,7 @@ index c3ef0331aadb1c6872284c56e5eada2405758fd2..73fe52177102e471bd5c15b331cb8d46
  	topHalf := func(i int, desc ocispec.Descriptor, span *tracing.Span, startAt time.Time) (<-chan *unpackStatus, error) {
  		var (
  			err     error
-@@ -435,11 +556,12 @@ func (u *Unpacker) unpack(
+@@ -435,11 +553,12 @@ func (u *Unpacker) unpack(
  			chainID string
  		)
  		if i > 0 && !parallel {
@@ -606,7 +506,7 @@ index c3ef0331aadb1c6872284c56e5eada2405758fd2..73fe52177102e471bd5c15b331cb8d46
  		if err != nil {
  			return nil, err
  		}
-@@ -451,11 +573,13 @@ func (u *Unpacker) unpack(
+@@ -451,11 +570,15 @@ func (u *Unpacker) unpack(
  
  		// inherits a filtered set of annotations which are provided as snapshot labels
  		snapshotLabels := layerSnapshotLabels(desc.Annotations)
@@ -617,12 +517,14 @@ index c3ef0331aadb1c6872284c56e5eada2405758fd2..73fe52177102e471bd5c15b331cb8d46
 -			snapshotLabels[labelSnapshotParent] = chainIDs[i-1].String()
 +			snapshotLabels[labelSnapshotParent] = preparations[i-1].Key
  		}
-+		maps.Copy(snapshotLabels, prepared.Labels)
++		for key, value := range prepared.Labels {
++			snapshotLabels[key] = value
++		}
 +		validateExistingSnapshot := prepared.ValidateExisting
  
  		var (
  			key    string
-@@ -465,17 +589,22 @@ func (u *Unpacker) unpack(
+@@ -465,17 +588,22 @@ func (u *Unpacker) unpack(
  
  		for try := 1; try <= 3; try++ {
  			// Prepare snapshot with from parent, label as root
@@ -649,7 +551,7 @@ index c3ef0331aadb1c6872284c56e5eada2405758fd2..73fe52177102e471bd5c15b331cb8d46
  						log.G(ctx).Debugf("snapshot %s with chainID %s already exists skip fetch blob %q ", snInfo.Name, chainID, desc.Digest)
  						// no need to handle, snapshot now found with chain id
  						return nil, nil
-@@ -542,12 +671,21 @@ func (u *Unpacker) unpack(
+@@ -542,12 +670,21 @@ func (u *Unpacker) unpack(
  					}
  
  					if i > 0 && parallel {
@@ -673,7 +575,7 @@ index c3ef0331aadb1c6872284c56e5eada2405758fd2..73fe52177102e471bd5c15b331cb8d46
  							return nil
  						}
  						return fmt.Errorf("failed to commit snapshot %s: %w", key, err)
-@@ -637,7 +775,10 @@ func (u *Unpacker) unpack(
+@@ -637,7 +774,10 @@ func (u *Unpacker) unpack(
  		return err
  	}
  
@@ -685,7 +587,7 @@ index c3ef0331aadb1c6872284c56e5eada2405758fd2..73fe52177102e471bd5c15b331cb8d46
  
  	for i, desc := range layers {
  		_, layerSpan := tracing.StartSpan(ctx, tracing.Name(unpackSpanPrefix, "unpackLayer"))
-@@ -650,6 +791,10 @@ func (u *Unpacker) unpack(
+@@ -650,6 +790,10 @@ func (u *Unpacker) unpack(
  		statusCh, err := topHalf(i, desc, layerSpan, unpackLayerStart)
  		if err != nil {
  			if parallel {
@@ -696,7 +598,7 @@ index c3ef0331aadb1c6872284c56e5eada2405758fd2..73fe52177102e471bd5c15b331cb8d46
  				break
  			} else {
  				layerSpan.SetStatus(err)
-@@ -673,7 +818,6 @@ func (u *Unpacker) unpack(
+@@ -673,7 +817,6 @@ func (u *Unpacker) unpack(
  
  	// In parallel mode, snapshots still need to be committed and rebased sequentially
  	if parallel {
@@ -704,29 +606,23 @@ index c3ef0331aadb1c6872284c56e5eada2405758fd2..73fe52177102e471bd5c15b331cb8d46
  		for _, sc := range statusChans {
  			if err := bottomHalf(<-sc, errs); err != nil {
  				errs = errors.Join(errs, err)
-@@ -685,22 +829,35 @@ func (u *Unpacker) unpack(
+@@ -685,22 +828,30 @@ func (u *Unpacker) unpack(
  	}
  
  	var chainID string
 +	gcLabel := ""
 +	gcSnapshotKey := ""
-+	gcContent := config.Digest
  	if len(chainIDs) > 0 {
  		chainID = chainIDs[len(chainIDs)-1].String()
-+		top := preparations[len(preparations)-1]
-+		gcLabel = top.GCQualifier
-+		gcSnapshotKey = top.Key
-+		if top.GCContent != "" {
-+			gcContent = top.GCContent
-+		}
++		gcLabel = preparations[len(preparations)-1].GCQualifier
++		gcSnapshotKey = preparations[len(preparations)-1].Key
 +	}
 +	gcRef := fmt.Sprintf("containerd.io/gc.ref.snapshot.%s", unpack.SnapshotterKey)
 +	if gcLabel != "" {
 +		gcRef += "/" + gcLabel
  	}
  	cinfo := content.Info{
--		Digest: config.Digest,
-+		Digest: gcContent,
+ 		Digest: config.Digest,
  		Labels: map[string]string{
 -			fmt.Sprintf("containerd.io/gc.ref.snapshot.%s", unpack.SnapshotterKey): chainID,
 +			gcRef: gcSnapshotKey,
@@ -745,7 +641,7 @@ index c3ef0331aadb1c6872284c56e5eada2405758fd2..73fe52177102e471bd5c15b331cb8d46
  		"duration": time.Since(unpackStart),
  	}).Debug("image unpacked")
 diff --git a/internal/cri/opts/container.go b/internal/cri/opts/container.go
-index 563d2a9835f8afa83f45977f3a6bf9f1d5d296eb..d5bd96855b1b3703b65df7dc368755027255d986 100644
+index 563d2a9835..d5bd96855b 100644
 --- a/internal/cri/opts/container.go
 +++ b/internal/cri/opts/container.go
 @@ -21,6 +21,7 @@ import (
@@ -834,18 +730,10 @@ index 563d2a9835f8afa83f45977f3a6bf9f1d5d296eb..d5bd96855b1b3703b65df7dc36875502
  	if err := images.Dispatch(ctx, u.Unpack(h), nil, i.Target()); err != nil {
  		_, _ = u.Wait()
 diff --git a/internal/cri/server/container_create.go b/internal/cri/server/container_create.go
-index 376628afe9f109b7989c778e1bd135c1eb686eeb..da3d0afd643833bf766b2d53298016879ede6387 100644
+index 376628afe9..329c7fb47d 100644
 --- a/internal/cri/server/container_create.go
 +++ b/internal/cri/server/container_create.go
-@@ -21,6 +21,7 @@ import (
- 	"errors"
- 	"fmt"
- 	"path/filepath"
-+	"slices"
- 	"strconv"
- 	"strings"
- 	"time"
-@@ -29,6 +30,9 @@ import (
+@@ -29,6 +29,9 @@ import (
  	"github.com/containerd/platforms"
  	"github.com/containerd/typeurl/v2"
  	"github.com/davecgh/go-spew/spew"
@@ -855,7 +743,7 @@ index 376628afe9f109b7989c778e1bd135c1eb686eeb..da3d0afd643833bf766b2d5329801687
  	imagespec "github.com/opencontainers/image-spec/specs-go/v1"
  	runtimespec "github.com/opencontainers/runtime-spec/specs-go"
  	"github.com/opencontainers/selinux/go-selinux"
-@@ -37,18 +41,21 @@ import (
+@@ -37,18 +40,21 @@ import (
  
  	containerd "github.com/containerd/containerd/v2/client"
  	"github.com/containerd/containerd/v2/core/containers"
@@ -877,7 +765,7 @@ index 376628afe9f109b7989c778e1bd135c1eb686eeb..da3d0afd643833bf766b2d5329801687
  	"github.com/containerd/containerd/v2/pkg/tracing"
  )
  
-@@ -192,7 +199,20 @@ func (c *criService) CreateContainer(ctx context.Context, r *runtime.CreateConta
+@@ -192,7 +198,20 @@ func (c *criService) CreateContainer(ctx context.Context, r *runtime.CreateConta
  	if err != nil {
  		return nil, fmt.Errorf("failed to resolve image %q: %w", config.GetImage().GetImage(), err)
  	}
@@ -899,7 +787,7 @@ index 376628afe9f109b7989c778e1bd135c1eb686eeb..da3d0afd643833bf766b2d5329801687
  	if err != nil {
  		return nil, fmt.Errorf("failed to get image from containerd %q: %w", image.ID, err)
  	}
-@@ -1234,6 +1254,112 @@ func (c *criService) linuxContainerMounts(sandboxID string, config *runtime.Cont
+@@ -1234,6 +1253,119 @@ func (c *criService) linuxContainerMounts(sandboxID string, config *runtime.Cont
  	return mounts
  }
  
@@ -915,8 +803,12 @@ index 376628afe9f109b7989c778e1bd135c1eb686eeb..da3d0afd643833bf766b2d5329801687
 +	isID := func(ref string) bool {
 +		// LocalResolve tries named references before abbreviated IDs.
 +		if ref != image.ID {
-+			if normalized, err := docker.ParseDockerRef(ref); err == nil && slices.Contains(image.References, normalized.String()) {
-+				return false
++			if normalized, err := docker.ParseDockerRef(ref); err == nil {
++				for _, alias := range image.References {
++					if normalized.String() == alias {
++						return false
++					}
++				}
 +			}
 +		}
 +		return ref != "" && (strings.HasPrefix(image.ID, ref) ||
@@ -928,9 +820,12 @@ index 376628afe9f109b7989c778e1bd135c1eb686eeb..da3d0afd643833bf766b2d5329801687
 +	}
 +	if requested == "" || isID(requested) {
 +		snapshotKey := func(candidate containerd.Image) (string, error) {
-+			key, err := snpkg.LookupDmverityImageSnapshotKey(ctx, candidate.ContentStore(), candidate.Target(), candidate.Platform())
-+			if err != nil || key != "" {
-+				return key, err
++			signed, err := snpkg.ImageHasDmverityReferrer(ctx, candidate.ContentStore(), candidate.Target(), candidate.Platform())
++			if err != nil {
++				return "", err
++			}
++			if signed {
++				return snpkg.DmverityImageSnapshotKey(ctx, candidate.ContentStore(), candidate.Target(), candidate.Platform())
 +			}
 +			diffIDs, err := candidate.RootFS(ctx)
 +			if err != nil {
@@ -1013,7 +908,7 @@ index 376628afe9f109b7989c778e1bd135c1eb686eeb..da3d0afd643833bf766b2d5329801687
  	sandboxInfo, err := c.client.SandboxStore().Get(ctx, id)
  	if err == nil {
 diff --git a/internal/cri/server/container_image_mount.go b/internal/cri/server/container_image_mount.go
-index c31917921489abd629c21d1f93c1f6491d38c755..e45f54b3cd8e5a1932673ef5d01becedcfaadca3 100644
+index c319179214..520b4f27b4 100644
 --- a/internal/cri/server/container_image_mount.go
 +++ b/internal/cri/server/container_image_mount.go
 @@ -21,10 +21,13 @@ import (
@@ -1055,45 +950,50 @@ index c31917921489abd629c21d1f93c1f6491d38c755..e45f54b3cd8e5a1932673ef5d01beced
  	target := c.getImageVolumeHostPath(sandboxID, imageID)
  
  	// Already mounted in another container on the same pod
-@@ -110,22 +121,29 @@ func (c *criService) mutateImageMount(
+@@ -110,23 +121,33 @@ func (c *criService) mutateImageMount(
  	if err != nil {
  		return fmt.Errorf("failed to ensure %s is mounted: %w", target, err)
  	}
 -	if !mounted {
--		img, err := c.client.ImageService().Get(ctx, ref)
--		if err != nil {
--			return fmt.Errorf("failed to get image volume ref %q: %w", ref, err)
-+	if capable {
-+		if err := c.rejectSignedImageVolume(ctx, containerdImage, snapshotter, platforms.Only(platform)); err != nil {
-+			return err
- 		}
-+	}
- 
--		i := containerd.NewImageWithPlatform(c.client, img, platforms.Only(platform))
--		if err := i.Unpack(ctx, snapshotter); err != nil {
--			return fmt.Errorf("failed to unpack image volume: %w", err)
-+	if !mounted {
-+		i := containerdImage
++	if mounted {
 +		if !capable {
-+			img, err := c.client.ImageService().Get(ctx, ref)
-+			if err != nil {
-+				return fmt.Errorf("failed to get image volume ref %q: %w", ref, err)
-+			}
-+			i = containerd.NewImageWithPlatform(c.client, img, platforms.Only(platform))
++			return setImageMountPath(extraMount, target)
++		}
++	}
++
++	i := containerdImage
++	if !capable {
+ 		img, err := c.client.ImageService().Get(ctx, ref)
+ 		if err != nil {
+ 			return fmt.Errorf("failed to get image volume ref %q: %w", ref, err)
  		}
 -
- 		diffIDs, err := i.RootFS(ctx)
- 		if err != nil {
- 			return fmt.Errorf("failed to get diff IDs for image volume %q: %w", ref, err)
+-		i := containerd.NewImageWithPlatform(c.client, img, platforms.Only(platform))
++		i = containerd.NewImageWithPlatform(c.client, img, platforms.Only(platform))
++	}
++	diffIDs, err := i.RootFS(ctx)
++	if err != nil {
++		return fmt.Errorf("failed to get diff IDs for image volume %q: %w", ref, err)
++	}
++	chainID := identity.ChainID(diffIDs).String()
++	if err := c.rejectSignedImageVolume(ctx, i, snapshotter, platforms.Only(platform)); err != nil {
++		return err
++	}
++	if !mounted {
+ 		if err := i.Unpack(ctx, snapshotter); err != nil {
+ 			return fmt.Errorf("failed to unpack image volume: %w", err)
  		}
- 		chainID := identity.ChainID(diffIDs).String()
-+		if err := i.Unpack(ctx, snapshotter); err != nil {
-+			return fmt.Errorf("failed to unpack image volume: %w", err)
-+		}
  
+-		diffIDs, err := i.RootFS(ctx)
+-		if err != nil {
+-			return fmt.Errorf("failed to get diff IDs for image volume %q: %w", ref, err)
+-		}
+-		chainID := identity.ChainID(diffIDs).String()
+-
  		// Get snapshot options with user namespace idmap labels if needed
  		snapshotOpts, err := c.getImageVolumeSnapshotOpts(ctx, extraMount)
-@@ -186,6 +204,10 @@ func (c *criService) mutateImageMount(
+ 		if err != nil {
+@@ -186,6 +207,10 @@ func (c *criService) mutateImageMount(
  		}
  	}
  
@@ -1104,7 +1004,7 @@ index c31917921489abd629c21d1f93c1f6491d38c755..e45f54b3cd8e5a1932673ef5d01beced
  	if imageSubPath := extraMount.GetImageSubPath(); imageSubPath != "" {
  		mountPoint, err := ensureImageSubPath(target, imageSubPath)
  		if err != nil {
-@@ -193,9 +215,7 @@ func (c *criService) mutateImageMount(
+@@ -193,9 +218,7 @@ func (c *criService) mutateImageMount(
  		}
  		target = mountPoint
  	}
@@ -1114,7 +1014,7 @@ index c31917921489abd629c21d1f93c1f6491d38c755..e45f54b3cd8e5a1932673ef5d01beced
  	// Clear UID/GID mappings from the mount to prevent the OCI runtime from
  	// attempting idmap on the bind mount. The idmap is already applied to the
  	// overlay lower layers via the snapshotter when the image volume is prepared.
-@@ -203,7 +223,6 @@ func (c *criService) mutateImageMount(
+@@ -203,7 +226,6 @@ func (c *criService) mutateImageMount(
  	// (e.g., by another container in the same pod).
  	extraMount.UidMappings = nil
  	extraMount.GidMappings = nil
@@ -1122,7 +1022,7 @@ index c31917921489abd629c21d1f93c1f6491d38c755..e45f54b3cd8e5a1932673ef5d01beced
  	return nil
  }
  
-@@ -283,3 +302,46 @@ func ensureImageSubPath(mountPoint, subPath string) (string, error) {
+@@ -283,3 +305,46 @@ func ensureImageSubPath(mountPoint, subPath string) (string, error) {
  
  	return file.Name(), nil
  }
@@ -1170,7 +1070,7 @@ index c31917921489abd629c21d1f93c1f6491d38c755..e45f54b3cd8e5a1932673ef5d01beced
 +	return capable, nil
 +}
 diff --git a/internal/cri/server/images/check.go b/internal/cri/server/images/check.go
-index c680536dd9d027ddb1ba601aaa22e18d29bad35c..c798622e10d13a3acedd81a97b926cddb3e9f735 100644
+index c680536dd9..2e2affc3cc 100644
 --- a/internal/cri/server/images/check.go
 +++ b/internal/cri/server/images/check.go
 @@ -19,9 +19,14 @@ package images
@@ -1202,7 +1102,7 @@ index c680536dd9d027ddb1ba601aaa22e18d29bad35c..c798622e10d13a3acedd81a97b926cdd
  			if !unpacked {
  				log.G(ctx).Warnf("The image %s is not unpacked.", i.Name())
  				// TODO(random-liu): Consider whether we should try unpack here.
-@@ -72,3 +78,26 @@ func (c *CRIImageService) CheckImages(ctx context.Context) error {
+@@ -72,3 +78,30 @@ func (c *CRIImageService) CheckImages(ctx context.Context) error {
  	wg.Wait()
  	return nil
  }
@@ -1213,11 +1113,15 @@ index c680536dd9d027ddb1ba601aaa22e18d29bad35c..c798622e10d13a3acedd81a97b926cdd
 +		return false, fmt.Errorf("get snapshotter %q capabilities: %w", snapshotter, err)
 +	}
 +	if slices.Contains(capabilities, plugins.CapabilityDmverityReferrers) {
-+		key, err := snpkg.LookupDmverityImageSnapshotKey(ctx, i.ContentStore(), i.Target(), platforms.Default())
++		signed, err := snpkg.ImageHasDmverityReferrer(ctx, i.ContentStore(), i.Target(), platforms.Default())
 +		if err != nil {
-+			return false, fmt.Errorf("resolve signed dm-verity snapshot for image %q: %w", i.Name(), err)
++			return false, fmt.Errorf("inspect signed dm-verity image %q: %w", i.Name(), err)
 +		}
-+		if key != "" {
++		if signed {
++			key, err := snpkg.DmverityImageSnapshotKey(ctx, i.ContentStore(), i.Target(), platforms.Default())
++			if err != nil {
++				return false, err
++			}
 +			if _, err := c.client.SnapshotService(snapshotter).Stat(ctx, key); err != nil {
 +				if errdefs.IsNotFound(err) {
 +					return false, nil
@@ -1230,7 +1134,7 @@ index c680536dd9d027ddb1ba601aaa22e18d29bad35c..c798622e10d13a3acedd81a97b926cdd
 +	return i.IsUnpacked(ctx, snapshotter)
 +}
 diff --git a/internal/cri/server/images/image_pull.go b/internal/cri/server/images/image_pull.go
-index 34e0a19b11827814982954ade8ffa52893507802..a0149931c1643cf4c25092dab1fb7cd2eecf5f56 100644
+index ec3cdf78e2..4f5f0d2bb4 100644
 --- a/internal/cri/server/images/image_pull.go
 +++ b/internal/cri/server/images/image_pull.go
 @@ -25,6 +25,7 @@ import (
@@ -1265,7 +1169,7 @@ index 34e0a19b11827814982954ade8ffa52893507802..a0149931c1643cf4c25092dab1fb7cd2
  	} else {
  		image, err = c.pullImageWithTransferService(ctx, ref, credentials, snapshotter, labels, imagePullProgressTimeout)
 diff --git a/internal/cri/server/images/service.go b/internal/cri/server/images/service.go
-index 9654d206ac0e16dcb39d54557420063442be9810..e73f8c8c7d22e662acfa1232bf2269d2ea2f0ec2 100644
+index 9654d206ac..e73f8c8c7d 100644
 --- a/internal/cri/server/images/service.go
 +++ b/internal/cri/server/images/service.go
 @@ -43,6 +43,8 @@ type imageClient interface {
@@ -1278,7 +1182,7 @@ index 9654d206ac0e16dcb39d54557420063442be9810..e73f8c8c7d22e662acfa1232bf2269d2
  
  type ImagePlatform struct {
 diff --git a/internal/cri/server/service.go b/internal/cri/server/service.go
-index f1ad1276ef34d44d56163798bc084a68c60378a5..88f15c9b1e3fc102974a7373d0021319e543d09f 100644
+index f1ad1276ef..88f15c9b1e 100644
 --- a/internal/cri/server/service.go
 +++ b/internal/cri/server/service.go
 @@ -144,7 +144,9 @@ type criService struct {
@@ -1293,7 +1197,7 @@ index f1ad1276ef34d44d56163798bc084a68c60378a5..88f15c9b1e3fc102974a7373d0021319
  	streamServer streaming.Server
  	// eventMonitor is the monitor monitors containerd events.
 diff --git a/internal/cri/store/image/image.go b/internal/cri/store/image/image.go
-index 2773c92f84244424d8639e4ea88b58308ae5f85c..23d8667a5478dc9af040bde1ece5bb1bba4dcb9a 100644
+index 2773c92f84..9cedf14535 100644
 --- a/internal/cri/store/image/image.go
 +++ b/internal/cri/store/image/image.go
 @@ -20,6 +20,7 @@ import (
@@ -1304,206 +1208,55 @@ index 2773c92f84244424d8639e4ea88b58308ae5f85c..23d8667a5478dc9af040bde1ece5bb1b
  	"strings"
  	"sync"
  
-@@ -56,6 +57,8 @@ type Image struct {
- 	Pinned bool
- 	// Snapshotters is a map whose keys are snapshotters for which this image has a snapshot.
- 	Snapshotters map[string]struct{}
-+	// referrerSnapshotters is the per-reference contribution merged when caching the image.
-+	referrerSnapshotters map[string]struct{}
- }
- 
- // Getter is used to get images but does not make changes
-@@ -133,6 +136,9 @@ func (s *Store) update(ref string, img *Image) error {
+@@ -133,6 +134,9 @@ func (s *Store) update(ref string, img *Image) error {
  	}
  	if oldExist {
  		if oldID == img.ID {
-+			if err := s.store.refreshSnapshotters(ref, *img); err != nil {
++			if err := s.store.refreshSnapshotters(img.ID, img.Snapshotters); err != nil {
 +				return err
 +			}
  			if s.store.isPinned(img.ID, ref) == img.Pinned {
  				return nil
  			}
-@@ -179,12 +185,49 @@ func (s *Store) getImage(ctx context.Context, i images.Image) (*Image, error) {
- 	}
- 
- 	snapshotters := make(map[string]struct{})
--	for label := range info.Labels {
--		const prefix = "containerd.io/gc.ref.snapshot."
--		if strings.HasPrefix(label, prefix) {
+@@ -182,7 +186,11 @@ func (s *Store) getImage(ctx context.Context, i images.Image) (*Image, error) {
+ 	for label := range info.Labels {
+ 		const prefix = "containerd.io/gc.ref.snapshot."
+ 		if strings.HasPrefix(label, prefix) {
 -			snapshotters[label[len(prefix):]] = struct{}{}
-+	addSnapshotters := func(snapshotters map[string]struct{}, info content.Info) {
-+		for label := range info.Labels {
-+			const prefix = "containerd.io/gc.ref.snapshot."
-+			if strings.HasPrefix(label, prefix) {
-+				snapshotter := label[len(prefix):]
-+				if separator := strings.IndexByte(snapshotter, '/'); separator >= 0 {
-+					snapshotter = snapshotter[:separator]
-+				}
-+				snapshotters[snapshotter] = struct{}{}
++			snapshotter := label[len(prefix):]
++			if separator := strings.IndexByte(snapshotter, '/'); separator >= 0 {
++				snapshotter = snapshotter[:separator]
 +			}
- 		}
- 	}
-+	addSnapshotters(snapshotters, info)
-+	referrerSnapshotters := make(map[string]struct{})
-+	children := images.LimitManifests(images.FilterPlatforms(images.ChildrenHandler(s.provider), s.platform), s.platform, 1)
-+	err = images.Walk(ctx, images.HandlerFunc(func(ctx context.Context, desc imagespec.Descriptor) ([]imagespec.Descriptor, error) {
-+		if images.IsIndexType(desc.MediaType) {
-+			return children(ctx, desc)
-+		}
-+		if !images.IsManifestType(desc.MediaType) {
-+			return nil, nil
-+		}
-+		info, err := s.provider.Info(ctx, desc.Digest)
-+		if err != nil {
-+			return nil, err
-+		}
-+		if referrer := info.Labels["containerd.io/gc.ref.content.dmverity"]; referrer != "" {
-+			retained, err := s.provider.Info(ctx, imagedigest.Digest(referrer))
-+			if errdefs.IsNotFound(err) {
-+				// This is only cache bookkeeping. Signed selection still
-+				// requires the retained referrer and its payloads.
-+				return nil, nil
-+			}
-+			if err != nil {
-+				return nil, err
-+			}
-+			addSnapshotters(referrerSnapshotters, retained)
-+		}
-+		return nil, nil
-+	}), i.Target)
-+	if err != nil {
-+		return nil, fmt.Errorf("get signed image snapshotters: %w", err)
-+	}
- 
- 	var spec imagespec.Image
- 	if err := json.Unmarshal(blob, &spec); err != nil {
-@@ -194,13 +237,14 @@ func (s *Store) getImage(ctx context.Context, i images.Image) (*Image, error) {
- 	pinned := i.Labels[labels.PinnedImageLabelKey] == labels.PinnedImageLabelValue
- 
- 	return &Image{
--		ID:           id,
--		References:   []string{i.Name},
--		ChainID:      chainID.String(),
--		Size:         size,
--		ImageSpec:    spec,
--		Pinned:       pinned,
--		Snapshotters: snapshotters,
-+		ID:                   id,
-+		References:           []string{i.Name},
-+		ChainID:              chainID.String(),
-+		Size:                 size,
-+		ImageSpec:            spec,
-+		Pinned:               pinned,
-+		Snapshotters:         snapshotters,
-+		referrerSnapshotters: referrerSnapshotters,
- 	}, nil
- 
- }
-@@ -229,10 +273,12 @@ func (s *Store) List() []Image {
- }
- 
- type store struct {
--	lock       sync.RWMutex
--	images     map[string]Image
--	digestSet  *digestset.Set
--	pinnedRefs map[string]sets.Set[string]
-+	lock               sync.RWMutex
-+	images             map[string]Image
-+	digestSet          *digestset.Set
-+	pinnedRefs         map[string]sets.Set[string]
-+	configSnapshotters map[string]map[string]struct{}
-+	refSnapshotters    map[string]map[string]map[string]struct{}
- }
- 
- func (s *store) list() []Image {
-@@ -265,19 +311,62 @@ func (s *store) add(img Image) error {
++			snapshotters[snapshotter] = struct{}{}
  		}
  	}
  
-+	if s.configSnapshotters == nil {
-+		s.configSnapshotters = make(map[string]map[string]struct{})
-+	}
-+	if s.refSnapshotters == nil {
-+		s.refSnapshotters = make(map[string]map[string]map[string]struct{})
-+	}
-+	s.configSnapshotters[img.ID] = maps.Clone(img.Snapshotters)
-+	if s.refSnapshotters[img.ID] == nil {
-+		s.refSnapshotters[img.ID] = make(map[string]map[string]struct{})
-+	}
-+	for _, ref := range img.References {
-+		s.refSnapshotters[img.ID][ref] = maps.Clone(img.referrerSnapshotters)
-+	}
-+	img.referrerSnapshotters = nil
- 	i, ok := s.images[img.ID]
- 	if !ok {
- 		// If the image doesn't exist, add it.
-+		img.Snapshotters = s.snapshotters(img.ID)
- 		s.images[img.ID] = img
- 		return nil
- 	}
+@@ -274,10 +282,23 @@ func (s *store) add(img Image) error {
  	// Or else, merge and sort the references.
  	i.References = docker.Sort(util.MergeStringSlices(i.References, img.References))
  	i.Pinned = i.Pinned || img.Pinned
-+	i.Snapshotters = s.snapshotters(img.ID)
++	i.Snapshotters = maps.Clone(img.Snapshotters)
  	s.images[img.ID] = i
  	return nil
  }
  
-+func (s *store) refreshSnapshotters(ref string, img Image) error {
++func (s *store) refreshSnapshotters(id string, snapshotters map[string]struct{}) error {
 +	s.lock.Lock()
 +	defer s.lock.Unlock()
-+	i, ok := s.images[img.ID]
++	i, ok := s.images[id]
 +	if !ok {
 +		return errdefs.ErrNotFound
 +	}
-+	s.configSnapshotters[img.ID] = maps.Clone(img.Snapshotters)
-+	s.refSnapshotters[img.ID][ref] = maps.Clone(img.referrerSnapshotters)
-+	i.Snapshotters = s.snapshotters(img.ID)
-+	s.images[img.ID] = i
++	i.Snapshotters = maps.Clone(snapshotters)
++	s.images[id] = i
 +	return nil
-+}
-+
-+// snapshotters requires the store lock.
-+func (s *store) snapshotters(id string) map[string]struct{} {
-+	snapshotters := maps.Clone(s.configSnapshotters[id])
-+	for _, refSnapshotters := range s.refSnapshotters[id] {
-+		if snapshotters == nil {
-+			snapshotters = maps.Clone(refSnapshotters)
-+		} else {
-+			maps.Copy(snapshotters, refSnapshotters)
-+		}
-+	}
-+	return snapshotters
 +}
 +
  func (s *store) isPinned(id, ref string) bool {
  	s.lock.RLock()
  	defer s.lock.RUnlock()
-@@ -375,6 +464,7 @@ func (s *store) delete(id, ref string) {
- 		return
- 	}
- 	i.References = util.SubtractStringSlice(i.References, ref)
-+	delete(s.refSnapshotters[digest.String()], ref)
- 	if len(i.References) != 0 {
- 		if refs := s.pinnedRefs[digest.String()]; refs != nil {
- 			if refs.Delete(ref); len(refs) == 0 {
-@@ -385,6 +475,7 @@ func (s *store) delete(id, ref string) {
- 			}
- 		}
- 
-+		i.Snapshotters = s.snapshotters(digest.String())
- 		s.images[digest.String()] = i
- 		return
- 	}
-@@ -392,4 +483,6 @@ func (s *store) delete(id, ref string) {
- 	s.digestSet.Remove(digest)
- 	delete(s.images, digest.String())
- 	delete(s.pinnedRefs, digest.String())
-+	delete(s.configSnapshotters, digest.String())
-+	delete(s.refSnapshotters, digest.String())
- }
 diff --git a/internal/dmverity/dmverity.go b/internal/dmverity/dmverity.go
-index 29121adfd378f6fa822e42d5d3b960a75920a4e0..be6e35422af5090503a9984f8d9ddcf38f1af636 100644
+index 29121adfd3..be6e35422a 100644
 --- a/internal/dmverity/dmverity.go
 +++ b/internal/dmverity/dmverity.go
 @@ -25,6 +25,12 @@ import (
@@ -1533,37 +1286,33 @@ index 29121adfd378f6fa822e42d5d3b960a75920a4e0..be6e35422af5090503a9984f8d9ddcf3
  	return fmt.Sprintf("/dev/mapper/%s", name)
  }
 diff --git a/internal/dmverity/dmverity_linux.go b/internal/dmverity/dmverity_linux.go
-index ccaf9882950285497b8d18e07deda610edf54378..010675c5f657d0a68904168de0e075f3d41ce5bb 100644
+index ccaf988295..987dc270f6 100644
 --- a/internal/dmverity/dmverity_linux.go
 +++ b/internal/dmverity/dmverity_linux.go
-@@ -19,10 +19,15 @@ package dmverity
+@@ -19,8 +19,11 @@ package dmverity
  import (
  	"fmt"
  	"os"
 +	"runtime"
-+	"slices"
 +	"strings"
  
  	"github.com/containerd/containerd/v2/core/mount"
 +	"github.com/containerd/go-dmverity/pkg/dm"
  	"github.com/containerd/go-dmverity/pkg/utils"
  	"github.com/containerd/go-dmverity/pkg/verity"
-+	"github.com/opencontainers/go-digest"
  )
- 
- func IsSupported() (bool, error) {
-@@ -124,6 +129,10 @@ func Format(dataDevice, hashDevice string, opts *DmverityOptions) (string, error
+@@ -124,6 +127,10 @@ func Format(dataDevice, hashDevice string, opts *DmverityOptions) (string, error
  //     Uses explicitly provided parameters from opts. All dm-verity parameters must be
  //     supplied programmatically since there's no superblock to read from.
  func Open(dataDevice string, name string, hashDevice string, rootHash string, hashOffset uint64, opts *DmverityOptions) (string, error) {
-+	return open(dataDevice, name, hashDevice, rootHash, hashOffset, opts, nil)
++	return open(dataDevice, name, hashDevice, rootHash, hashOffset, opts, "")
 +}
 +
-+func open(dataDevice string, name string, hashDevice string, rootHash string, hashOffset uint64, opts *DmverityOptions, signature []byte) (string, error) {
++func open(dataDevice string, name string, hashDevice string, rootHash string, hashOffset uint64, opts *DmverityOptions, signatureFile string) (string, error) {
  	if rootHash == "" {
  		return "", fmt.Errorf("rootHash cannot be empty")
  	}
-@@ -169,7 +178,15 @@ func Open(dataDevice string, name string, hashDevice string, rootHash string, ha
+@@ -169,7 +176,15 @@ func Open(dataDevice string, name string, hashDevice string, rootHash string, ha
  		hashLoopDevice = dataLoopDevice
  	}
  
@@ -1571,59 +1320,42 @@ index ccaf9882950285497b8d18e07deda610edf54378..010675c5f657d0a68904168de0e075f3
 +	// go-dmverity stores the signature on the current OS thread. If the function switches
 +	// threads mid-execution, the signature might not be correctly associated with the thread.
 +	// Stay on that OS thread so the kernel can find the signature and the library cleanup correctly.
-+	if signature != nil {
++	if signatureFile != "" {
 +		runtime.LockOSThread()
 +		defer runtime.UnlockOSThread()
 +	}
 +
-+	devicePath, err := verity.OpenWithSignature(&params, name, dataLoopDevice, hashLoopDevice, rootDigest, signature, nil)
++	devicePath, err := verity.Open(&params, name, dataLoopDevice, hashLoopDevice, rootDigest, signatureFile, nil)
  	if err != nil {
  		dataLoop.Close()
  		if hashLoop != nil {
-@@ -187,6 +204,32 @@ func Open(dataDevice string, name string, hashDevice string, rootHash string, ha
+@@ -187,6 +202,14 @@ func Open(dataDevice string, name string, hashDevice string, rootHash string, ha
  	return devicePath, nil
  }
  
 +// OpenSigned creates a dm-verity mapping with kernel root-hash signature verification.
-+func OpenSigned(dataDevice string, name string, hashDevice string, rootHash string, hashOffset uint64, signature []byte) (string, error) {
-+	if len(signature) == 0 {
-+		return "", fmt.Errorf("signature cannot be empty")
++func OpenSigned(dataDevice string, name string, hashDevice string, rootHash string, hashOffset uint64, signatureFile string) (string, error) {
++	if signatureFile == "" {
++		return "", fmt.Errorf("signature file cannot be empty")
 +	}
-+	return open(dataDevice, name, hashDevice, rootHash, hashOffset, nil, signature)
-+}
-+
-+// ReadVerifiedSignature reads the signature selected by the referrer digest.
-+// It verifies artifact identity, not kernel trust in the signature.
-+func ReadVerifiedSignature(source, signatureDigest string) ([]byte, error) {
-+	expected, err := digest.Parse(signatureDigest)
-+	if err != nil {
-+		return nil, fmt.Errorf("parse dm-verity signature digest %q: %w", signatureDigest, err)
-+	}
-+	path := SignaturePath(source)
-+	signature, err := verity.ReadSignatureFile(path)
-+	if err != nil {
-+		return nil, fmt.Errorf("read dm-verity signature %q: %w", path, err)
-+	}
-+	if actual := expected.Algorithm().FromBytes(signature); actual != expected {
-+		return nil, fmt.Errorf("dm-verity signature digest %s does not match signed identity %s", actual, expected)
-+	}
-+	return signature, nil
++	return open(dataDevice, name, hashDevice, rootHash, hashOffset, nil, signatureFile)
 +}
 +
  func Close(name string) error {
  	if err := verity.Close(name); err != nil {
  		return fmt.Errorf("failed to close dm-verity device: %w", err)
-@@ -208,3 +251,39 @@ func VerifyDevice(name string, rootHash string) error {
+@@ -208,3 +231,46 @@ func VerifyDevice(name string, rootHash string) error {
  
  	return nil
  }
 +
 +// VerifySignedDevice checks device health, the expected root hash, and signature enforcement.
-+func VerifySignedDevice(name, rootHash string) error {
++func VerifySignedDevice(name string, rootHash string) error {
 +	if err := VerifyDevice(name, rootHash); err != nil {
 +		return err
 +	}
 +
++	// Open the device-mapper control to inspect the table for signature enforcement.
 +	control, err := dm.Open()
 +	if err != nil {
 +		return fmt.Errorf("open device-mapper control: %w", err)
@@ -1643,22 +1375,28 @@ index ccaf9882950285497b8d18e07deda610edf54378..010675c5f657d0a68904168de0e075f3
 +}
 +
 +func hasRootHashSignatureOption(table string) bool {
-+	// See https://docs.kernel.org/admin-guide/device-mapper/verity.html#construction-parameters.
-+	const verityTableRequiredParamCount = 10
++	// TableStatus returns ten required verity parameters, then the optional argument count.
++	const requiredParamsCount = 10
 +	fields := strings.Fields(table)
-+	if len(fields) <= verityTableRequiredParamCount {
++	if len(fields) <= requiredParamsCount {
 +		return false
 +	}
 +
-+	// Skip #opt_params and search the optional arguments.
-+	return slices.Contains(fields[verityTableRequiredParamCount+1:], "root_hash_sig_key_desc")
++	// Skip the kernel-generated count and search the optional arguments.
++	optionalArgs := fields[requiredParamsCount+1:]
++	for _, opt := range optionalArgs {
++		if opt == "root_hash_sig_key_desc" {
++			return true
++		}
++	}
++	return false
 +}
 diff --git a/pkg/snapshotters/dmverity.go b/pkg/snapshotters/dmverity.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..5a85e35bbcdeb3be033e42bd4da6e7d08051b801
+index 0000000000..f2d028a023
 --- /dev/null
 +++ b/pkg/snapshotters/dmverity.go
-@@ -0,0 +1,230 @@
+@@ -0,0 +1,222 @@
 +/*
 +   Copyright The containerd Authors.
 +
@@ -1743,8 +1481,9 @@ index 0000000000000000000000000000000000000000..5a85e35bbcdeb3be033e42bd4da6e7d0
 +	dmverityReferrerSignatureDigestLabel = "containerd.io/snapshot/erofs.dmverity.signature-digest"
 +)
 +
-+// DmveritySnapshotKey binds a signed layer to its root, signature and selected parent.
-+func DmveritySnapshotKey(chainID, parent, rootHash, signatureDigest string) (string, error) {
++// DmveritySnapshotKey binds a signed layer to its root and selected parent.
++// Signature replacement for the same root preserves the existing materialization.
++func DmveritySnapshotKey(chainID, parent, rootHash string) (string, error) {
 +	chainDigest, err := digest.Parse(chainID)
 +	if err != nil {
 +		return "", fmt.Errorf("parse OCI ChainID %q: %w", chainID, err)
@@ -1752,19 +1491,13 @@ index 0000000000000000000000000000000000000000..5a85e35bbcdeb3be033e42bd4da6e7d0
 +	if err := validateRootHash(rootHash); err != nil {
 +		return "", err
 +	}
-+	signature, err := digest.Parse(signatureDigest)
-+	if err != nil {
-+		return "", fmt.Errorf("parse dm-verity signature digest %q: %w", signatureDigest, err)
-+	}
-+	key := digest.FromString("erofs-dmverity-v3\n" + parent + "\n" + chainDigest.String() + "\n" +
-+		strings.ToLower(rootHash) + "\n" + signature.String())
-+	return key.String() + "-dmverity-v3", nil
++	key := digest.FromString("erofs-dmverity-v2\n" + parent + "\n" + chainDigest.String() + "\n" + strings.ToLower(rootHash))
++	return key.String() + "-dmverity-v2", nil
 +}
 +
 +// DmverityTarget is the trusted layer annotation. Payload descriptors are
 +// resolved from the selected referrer in the local content store.
 +type DmverityTarget struct {
-+	Referrer  digest.Digest      `json:"referrer,omitempty"`
 +	RootHash  string             `json:"rootHash"`
 +	Metadata  ocispec.Descriptor `json:"metadata"`
 +	Tree      ocispec.Descriptor `json:"tree"`
@@ -1789,7 +1522,6 @@ index 0000000000000000000000000000000000000000..5a85e35bbcdeb3be033e42bd4da6e7d0
 +func targetAnnotation(info *DmverityTarget) (string, error) {
 +	// Carry only the fields needed to identify and read the selected payloads.
 +	target := DmverityTarget{
-+		Referrer:  info.Referrer,
 +		RootHash:  info.RootHash,
 +		Metadata:  compactDescriptor(info.Metadata),
 +		Tree:      compactDescriptor(info.Tree),
@@ -1862,15 +1594,15 @@ index 0000000000000000000000000000000000000000..5a85e35bbcdeb3be033e42bd4da6e7d0
 +
 +// ValidateDmveritySnapshot rejects a snapshot that lacks the selected signed identity.
 +func ValidateDmveritySnapshot(existing, expected map[string]string) error {
-+	expectedRootHash, expectedSignatureDigest, expectedSigned, err := GetDmveritySnapshotIdentity(expected)
++	expectedRootHash, _, expectedSigned, err := GetDmveritySnapshotIdentity(expected)
 +	if err != nil {
 +		return fmt.Errorf("invalid expected dm-verity snapshot identity: %w", err)
 +	}
-+	return validateDmveritySnapshot(existing, expectedRootHash, expectedSignatureDigest, expectedSigned)
++	return validateDmveritySnapshot(existing, expectedRootHash, expectedSigned)
 +}
 +
-+func validateDmveritySnapshot(existing map[string]string, expectedRootHash, expectedSignatureDigest string, expectedSigned bool) error {
-+	existingRootHash, existingSignatureDigest, existingSigned, err := GetDmveritySnapshotIdentity(existing)
++func validateDmveritySnapshot(existing map[string]string, expectedRootHash string, expectedSigned bool) error {
++	existingRootHash, _, existingSigned, err := GetDmveritySnapshotIdentity(existing)
 +	if err != nil {
 +		return fmt.Errorf("invalid existing dm-verity snapshot identity: %w", err)
 +	}
@@ -1884,17 +1616,15 @@ index 0000000000000000000000000000000000000000..5a85e35bbcdeb3be033e42bd4da6e7d0
 +	if !strings.EqualFold(existingRootHash, expectedRootHash) {
 +		return fmt.Errorf("existing snapshot has a different signed dm-verity root hash; remove the affected snapshot and descendants or reimage before retrying")
 +	}
-+	if existingSignatureDigest != expectedSignatureDigest {
-+		return fmt.Errorf("existing snapshot has a different signed dm-verity signature digest; remove the affected snapshot and descendants or reimage before retrying")
-+	}
++	// Reuse keeps the existing signature label and mounted materialization unchanged.
 +	return nil
 +}
 diff --git a/pkg/snapshotters/dmverity_referrers.go b/pkg/snapshotters/dmverity_referrers.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..0e0a592e34b0aad73487a1f55a3a80ddc764e2a4
+index 0000000000..1a6ab51714
 --- /dev/null
 +++ b/pkg/snapshotters/dmverity_referrers.go
-@@ -0,0 +1,813 @@
+@@ -0,0 +1,652 @@
 +/*
 +   Copyright The containerd Authors.
 +
@@ -1916,12 +1646,9 @@ index 0000000000000000000000000000000000000000..0e0a592e34b0aad73487a1f55a3a80dd
 +import (
 +	"context"
 +	"encoding/json"
-+	"errors"
 +	"fmt"
 +	"maps"
 +	"strings"
-+	"sync"
-+	"time"
 +
 +	"github.com/containerd/containerd/v2/core/content"
 +	"github.com/containerd/containerd/v2/core/images"
@@ -1958,7 +1685,6 @@ index 0000000000000000000000000000000000000000..0e0a592e34b0aad73487a1f55a3a80dd
 +		return snapshots.LayerPreparation{}, err
 +	}
 +	expectedRootHash := labels[dmverityReferrerRootHashLabel]
-+	expectedSignatureDigest := labels[dmverityReferrerSignatureDigestLabel]
 +	expectedSigned := len(labels) > 0
 +	preparation := snapshots.LayerPreparation{
 +		Key:    chainID,
@@ -1967,23 +1693,15 @@ index 0000000000000000000000000000000000000000..0e0a592e34b0aad73487a1f55a3a80dd
 +			if expectedSigned && info.Parent != parent {
 +				return fmt.Errorf("existing signed snapshot has parent %q, expected %q", info.Parent, parent)
 +			}
-+			return validateDmveritySnapshot(info.Labels, expectedRootHash, expectedSignatureDigest, expectedSigned)
++			return validateDmveritySnapshot(info.Labels, expectedRootHash, expectedSigned)
 +		},
 +	}
 +	if len(labels) > 0 {
-+		target, err := ParseDmverityTarget(desc.Annotations[TargetLayerDmverityLabel])
++		preparation.Key, err = DmveritySnapshotKey(chainID, parent, expectedRootHash)
 +		if err != nil {
 +			return snapshots.LayerPreparation{}, err
 +		}
-+		if err := target.Referrer.Validate(); err != nil {
-+			return snapshots.LayerPreparation{}, fmt.Errorf("invalid dm-verity referrer digest: %w", err)
-+		}
-+		preparation.Key, err = DmveritySnapshotKey(chainID, parent, expectedRootHash, expectedSignatureDigest)
-+		if err != nil {
-+			return snapshots.LayerPreparation{}, err
-+		}
-+		// Retire the chain with its referrer, not the shared image config.
-+		preparation.GCContent = target.Referrer
++		// Keep each signed variant reachable even when manifests share a config.
 +		preparation.GCQualifier = "dmverity-" + digest.FromString(preparation.Key).Encoded()
 +	}
 +	return preparation, nil
@@ -1993,30 +1711,16 @@ index 0000000000000000000000000000000000000000..0e0a592e34b0aad73487a1f55a3a80dd
 +// artifacts, using the same preparation policy as unpack. Legacy signed keys
 +// are not adopted or modified; the selected chain is materialized alongside them.
 +func DmverityImageSnapshotKey(ctx context.Context, store content.Store, target ocispec.Descriptor, platform platforms.MatchComparer) (string, error) {
-+	key, err := LookupDmverityImageSnapshotKey(ctx, store, target, platform)
-+	if err == nil && key == "" {
-+		return "", fmt.Errorf("image %s has no selected signed snapshot chain", target.Digest)
-+	}
-+	return key, err
-+}
-+
-+// LookupDmverityImageSnapshotKey returns an empty key for an unsigned image.
-+// A retained signed observation requires a complete, valid signed chain.
-+func LookupDmverityImageSnapshotKey(ctx context.Context, store content.Store, target ocispec.Descriptor, platform platforms.MatchComparer) (string, error) {
 +	children := images.LimitManifests(images.FilterPlatforms(images.ChildrenHandler(store), platform), platform, 1)
++	cached := AppendCachedSignatureHandlerWrapper(store)(children)
 +	var key string
 +	handler := images.HandlerFunc(func(ctx context.Context, desc ocispec.Descriptor) ([]ocispec.Descriptor, error) {
-+		selected, err := children(ctx, desc)
-+		if err != nil || !images.IsManifestType(desc.MediaType) {
-+			return selected, err
-+		}
-+		targets, _, err := loadRetainedDmverityBundle(ctx, store, desc, sanitizeDmverityImageLayers(selected))
-+		if err != nil || targets == nil {
-+			return nil, err
-+		}
-+		selected, err = annotateDmverityTargets(selected, targets)
++		selected, err := cached.Handle(ctx, desc)
 +		if err != nil {
 +			return nil, err
++		}
++		if !images.IsManifestType(desc.MediaType) {
++			return selected, nil
 +		}
 +		// ChildrenHandler returns the config followed by the ordered layers.
 +		if len(selected) == 0 {
@@ -2045,13 +1749,13 @@ index 0000000000000000000000000000000000000000..0e0a592e34b0aad73487a1f55a3a80dd
 +			}
 +			key = prepared.Key
 +		}
-+		if key == "" {
-+			return nil, fmt.Errorf("manifest %s has no selected signed snapshot chain", desc.Digest)
-+		}
 +		return nil, nil
 +	})
 +	if err := images.Walk(ctx, handler, target); err != nil {
 +		return "", err
++	}
++	if key == "" {
++		return "", fmt.Errorf("image %s has no selected signed snapshot chain", target.Digest)
 +	}
 +	return key, nil
 +}
@@ -2060,10 +1764,6 @@ index 0000000000000000000000000000000000000000..0e0a592e34b0aad73487a1f55a3a80dd
 +	desc   ocispec.Descriptor
 +	layers map[string]*DmverityTarget
 +}
-+
-+type malformedDmverityReferrerError struct{ error }
-+
-+func (e malformedDmverityReferrerError) Unwrap() error { return e.error }
 +
 +func fetchSignatures(
 +	ctx context.Context,
@@ -2087,56 +1787,30 @@ index 0000000000000000000000000000000000000000..0e0a592e34b0aad73487a1f55a3a80dd
 +		return nil, false, fmt.Errorf("fetch dm-verity referrers for %s: %w", subject.Digest, err)
 +	}
 +	var selected ocispec.Descriptor
-+	var selectedCreatedTime time.Time
-+	found := false
 +	for _, referrer := range referrers {
 +		if referrer.ArtifactType != signatureArtifactType {
 +			continue
 +		}
-+		var createdTime time.Time
-+		if value := referrer.Annotations[ocispec.AnnotationCreated]; value != "" {
-+			parsed, err := time.Parse(time.RFC3339Nano, value)
-+			if err != nil {
-+				log.G(ctx).WithField("bundle", referrer.Digest).WithError(err).
-+					Warn("Ignoring invalid dm-verity referrer creation time")
-+			} else {
-+				createdTime = parsed
-+			}
++		if referrer.MediaType != ocispec.MediaTypeImageManifest {
++			return nil, true, fmt.Errorf(
++				"dm-verity referrer %s has unexpected media type %q",
++				referrer.Digest,
++				referrer.MediaType,
++			)
 +		}
-+		// Registry order is unspecified. Break equal or missing timestamp ties by digest.
-+		if found && (createdTime.Before(selectedCreatedTime) ||
-+			createdTime.Equal(selectedCreatedTime) && referrer.Digest >= selected.Digest) {
++		if selected.Digest == referrer.Digest {
 +			continue
 +		}
++		if selected.Digest != "" {
++			return nil, true, fmt.Errorf(
++				"manifest %s has multiple dm-verity referrers; the publisher contract allows one bundle per manifest",
++				subject.Digest,
++			)
++		}
 +		selected = referrer
-+		selectedCreatedTime = createdTime
-+		found = true
 +	}
-+	if !found {
++	if selected.Digest == "" {
 +		return nil, true, nil
-+	}
-+	for _, referrer := range referrers {
-+		if referrer.ArtifactType == signatureArtifactType && referrer.Digest == selected.Digest &&
-+			(referrer.MediaType != selected.MediaType || referrer.Size != selected.Size) {
-+			return nil, true, malformedDmverityReferrerError{
-+				fmt.Errorf("conflicting dm-verity referrer descriptors for %s", selected.Digest),
-+			}
-+		}
-+	}
-+	if err := selected.Digest.Validate(); err != nil {
-+		return nil, true, malformedDmverityReferrerError{
-+			fmt.Errorf("invalid dm-verity referrer digest %q: %w", selected.Digest, err),
-+		}
-+	}
-+	if selected.MediaType != ocispec.MediaTypeImageManifest {
-+		return nil, true, malformedDmverityReferrerError{
-+			fmt.Errorf("dm-verity referrer %s has unexpected media type %q", selected.Digest, selected.MediaType),
-+		}
-+	}
-+	if selected.Size <= 0 {
-+		return nil, true, malformedDmverityReferrerError{
-+			fmt.Errorf("invalid dm-verity referrer size %d for %s", selected.Size, selected.Digest),
-+		}
 +	}
 +
 +	if err := remotes.Fetch(ctx, store, fetcher, selected); err != nil && !errdefs.IsAlreadyExists(err) {
@@ -2170,17 +1844,9 @@ index 0000000000000000000000000000000000000000..0e0a592e34b0aad73487a1f55a3a80dd
 +	}
 +	var manifest ocispec.Manifest
 +	if err := json.Unmarshal(data, &manifest); err != nil {
-+		return nil, malformedDmverityReferrerError{
-+			fmt.Errorf("parse dm-verity referrer %s: %w", referrer.Digest, err),
-+		}
++		return nil, fmt.Errorf("parse dm-verity referrer %s: %w", referrer.Digest, err)
 +	}
-+	targets, err := readDmverityBundleManifest(manifest, referrer, subject, imageLayers)
-+	if err != nil {
-+		return nil, malformedDmverityReferrerError{
-+			fmt.Errorf("invalid dm-verity referrer %s: %w", referrer.Digest, err),
-+		}
-+	}
-+	return targets, nil
++	return readDmverityBundleManifest(manifest, referrer, subject, imageLayers)
 +}
 +
 +func readDmverityBundleManifest(
@@ -2212,16 +1878,13 @@ index 0000000000000000000000000000000000000000..0e0a592e34b0aad73487a1f55a3a80dd
 +		if _, ok := imageLayers[sourceDigest]; !ok {
 +			continue
 +		}
-+		if err := layer.Digest.Validate(); err != nil {
-+			return nil, fmt.Errorf("bundle descriptor for layer %s has invalid payload digest %q: %w", sourceDigest, layer.Digest, err)
-+		}
 +		if layer.Size <= 0 {
 +			return nil, fmt.Errorf("bundle descriptor %s has invalid payload size %d", layer.Digest, layer.Size)
 +		}
 +
 +		info := infoMap[sourceDigest]
 +		if info == nil {
-+			info = &DmverityTarget{Referrer: referrer.Digest}
++			info = &DmverityTarget{}
 +			infoMap[sourceDigest] = info
 +		}
 +		switch layer.MediaType {
@@ -2269,34 +1932,17 @@ index 0000000000000000000000000000000000000000..0e0a592e34b0aad73487a1f55a3a80dd
 +	return infoMap, nil
 +}
 +
-+// AppendSignatureHandlerWrapper retains referrers for fetch-only pulls without rotating an existing selection.
++// AppendSignatureHandlerWrapper fetches, validates, and retains the dm-verity referrer for an image manifest.
 +func AppendSignatureHandlerWrapper(fetcher remotes.Fetcher, store content.Store) func(images.Handler) images.Handler {
 +	return func(handler images.Handler) images.Handler {
 +		return &dmverityHandler{handler: handler, fetcher: fetcher, store: store}
 +	}
 +}
 +
-+// DmverityUnpackHandlers gives unpack the candidate and publishes replacements only after a successful pull.
-+func DmverityUnpackHandlers(fetcher remotes.Fetcher, store content.Store) (func(images.Handler) images.Handler, func(context.Context) error) {
-+	h := &dmverityHandler{fetcher: fetcher, store: store, stageRotations: true}
-+	return func(handler images.Handler) images.Handler {
-+		h.handler = handler
-+		return h
-+	}, h.publishRotations
-+}
-+
-+type dmverityRotation struct {
-+	subject, previous, candidate digest.Digest
-+}
-+
 +type dmverityHandler struct {
 +	handler images.Handler
 +	fetcher remotes.Fetcher
 +	store   content.Store
-+
-+	stageRotations bool
-+	mu             sync.Mutex
-+	rotations      []dmverityRotation
 +}
 +
 +// AppendCachedSignatureHandlerWrapper restores validated targets from retained referrers.
@@ -2336,38 +1982,27 @@ index 0000000000000000000000000000000000000000..0e0a592e34b0aad73487a1f55a3a80dd
 +	requireSigned := false
 +	if h.fetcher != nil {
 +		selected, discovered, err := fetchSignatures(ctx, h.fetcher, h.store, desc, imageLayers)
-+		if err == nil && selected != nil {
-+			// Retain the payloads before exposing their descriptors to unpack.
-+			err = persistSignatureReferrer(ctx, h.handler, h.store, selected)
-+		}
 +		if err != nil {
-+			var malformed malformedDmverityReferrerError
-+			if !errors.As(err, &malformed) {
-+				return nil, err
-+			}
-+			selected = nil
-+			log.G(ctx).WithField("manifest", desc.Digest).WithError(err).
-+				Warn("Ignoring malformed latest dm-verity referrer; checking retained selection")
-+		} else if discovered && selected == nil {
-+			current, err := recordDmverityObservation(ctx, h.store, desc.Digest, "", imageLayers)
++			return nil, err
++		}
++		if discovered && selected == nil {
++			signed, err := recordDmverityObservation(ctx, h.store, desc.Digest, "", imageLayers)
 +			if err != nil {
 +				return nil, fmt.Errorf("record absence of dm-verity referrer for %s: %w", desc.Digest, err)
 +			}
-+			if current == "" {
++			if !signed {
 +				return children, nil
 +			}
 +			requireSigned = true
 +		}
 +		if selected != nil {
-+			current, err := recordDmverityObservation(ctx, h.store, desc.Digest, selected.desc.Digest, imageLayers)
++			// Retain the payloads before exposing their descriptors to unpack.
++			if err := persistSignatureReferrer(ctx, h.handler, h.store, selected); err != nil {
++				return nil, err
++			}
++			_, err := recordDmverityObservation(ctx, h.store, desc.Digest, selected.desc.Digest, imageLayers)
 +			if err != nil {
 +				return nil, fmt.Errorf("record dm-verity referrer for %s: %w", desc.Digest, err)
-+			}
-+			if h.stageRotations && current != selected.desc.Digest {
-+				h.mu.Lock()
-+				h.rotations = append(h.rotations, dmverityRotation{desc.Digest, current, selected.desc.Digest})
-+				h.mu.Unlock()
-+				return annotateDmverityTargets(children, selected.layers)
 +			}
 +			requireSigned = true
 +		}
@@ -2386,117 +2021,61 @@ index 0000000000000000000000000000000000000000..0e0a592e34b0aad73487a1f55a3a80dd
 +	return annotateDmverityTargets(children, info)
 +}
 +
-+// recordDmverityObservation records first observations and checks root continuity
-+// for replacements. It returns the referrer still selected for cached creates.
 +func recordDmverityObservation(
 +	ctx context.Context,
 +	store content.Store,
 +	subject, referrer digest.Digest,
 +	imageLayers map[string]struct{},
-+) (digest.Digest, error) {
++) (bool, error) {
 +	if err := dmverityObservationLocks.Lock(ctx, subject.String()); err != nil {
-+		return "", err
++		return false, err
 +	}
 +	defer dmverityObservationLocks.Unlock(subject.String())
 +
 +	info, err := store.Info(ctx, subject)
 +	if err != nil {
-+		return "", fmt.Errorf("read current dm-verity observation for manifest %s: %w", subject, err)
++		return false, fmt.Errorf("read current dm-verity observation for manifest %s: %w", subject, err)
 +	}
 +	currentDigest, currentSigned, currentNoReferrer, err := parseDmverityObservation(info)
 +	if err != nil {
-+		return "", err
++		return false, err
 +	}
 +	if referrer == "" {
 +		if currentSigned {
-+			return currentDigest, nil
++			return true, nil
 +		}
 +		if currentNoReferrer {
-+			return "", nil
++			return false, nil
 +		}
 +		err := updateDmverityObservation(ctx, store, subject, "", "true")
-+		return "", err
++		return false, err
 +	}
 +
 +	if currentSigned {
 +		if currentDigest == referrer {
-+			return currentDigest, nil
++			return true, nil
 +		}
 +		subjectDesc := ocispec.Descriptor{Digest: subject}
 +		retained, _, err := loadRetainedDmverityBundle(ctx, store, subjectDesc, imageLayers)
 +		if err != nil {
-+			return "", err
++			return false, err
 +		}
 +		replacement, err := readDmverityBundle(ctx, store, ocispec.Descriptor{Digest: referrer}, subjectDesc, imageLayers)
 +		if err != nil {
-+			return "", err
++			return false, err
 +		}
 +		for layerDigest, target := range retained {
 +			next := replacement[layerDigest]
 +			if next == nil || !strings.EqualFold(target.RootHash, next.RootHash) {
-+				return "", fmt.Errorf("dm-verity referrer replacement for manifest %s changes root hash for layer %s", subject, layerDigest)
++				return false, fmt.Errorf("dm-verity referrer replacement for manifest %s changes root hash for layer %s", subject, layerDigest)
 +			}
 +		}
-+		return currentDigest, nil
 +	}
 +
 +	if err := updateDmverityObservation(ctx, store, subject, referrer.String(), ""); err != nil {
-+		return "", err
++		return false, err
 +	}
-+	return referrer, nil
-+}
-+
-+func (h *dmverityHandler) publishRotations(ctx context.Context) error {
-+	// Dispatch and unpack have joined their workers; the pull still holds its lease.
-+	for _, rotation := range h.rotations {
-+		if err := h.publishRotation(ctx, rotation); err != nil {
-+			return fmt.Errorf("publish dm-verity replacement for %s: %w", rotation.subject, err)
-+		}
-+	}
-+	return nil
-+}
-+
-+func (h *dmverityHandler) publishRotation(ctx context.Context, rotation dmverityRotation) error {
-+	info, err := h.store.Info(ctx, rotation.candidate)
-+	if err != nil {
-+		return err
-+	}
-+	// Wait can also succeed for a manifest that was fetched but not unpacked.
-+	unpacked := false
-+	for label, key := range info.Labels {
-+		if key != "" && strings.HasPrefix(label, "containerd.io/gc.ref.snapshot.") &&
-+			strings.HasSuffix(label, "/dmverity-"+digest.FromString(key).Encoded()) {
-+			unpacked = true
-+			break
-+		}
-+	}
-+	if !unpacked {
-+		return nil
-+	}
-+
-+	if err := dmverityObservationLocks.Lock(ctx, rotation.subject.String()); err != nil {
-+		return err
-+	}
-+	defer dmverityObservationLocks.Unlock(rotation.subject.String())
-+	info, err = h.store.Info(ctx, rotation.subject)
-+	if err != nil {
-+		return err
-+	}
-+	current, _, _, err := parseDmverityObservation(info)
-+	if err != nil {
-+		return err
-+	}
-+	if current == rotation.candidate {
-+		return nil
-+	}
-+	if current != rotation.previous {
-+		return fmt.Errorf("dm-verity selection changed from %s to %s before publishing %s: %w",
-+			rotation.previous, current, rotation.candidate, errdefs.ErrAborted)
-+	}
-+	if err := ctx.Err(); err != nil {
-+		return err
-+	}
-+	return updateDmverityObservation(ctx, h.store, rotation.subject, rotation.candidate.String(), "")
++	return true, nil
 +}
 +
 +func parseDmverityObservation(info content.Info) (digest.Digest, bool, bool, error) {
@@ -2561,18 +2140,11 @@ index 0000000000000000000000000000000000000000..0e0a592e34b0aad73487a1f55a3a80dd
 +	if err != nil {
 +		return nil, true, fmt.Errorf("read retained signed dm-verity bundle for manifest %s: %w", subject.Digest, err)
 +	}
-+	if err := validateDmverityPayloads(ctx, store, targets); err != nil {
-+		return nil, true, err
-+	}
-+	return targets, true, nil
-+}
-+
-+func validateDmverityPayloads(ctx context.Context, store content.Store, targets map[string]*DmverityTarget) error {
 +	for layerDigest, target := range targets {
 +		for _, payload := range []ocispec.Descriptor{target.Metadata, target.Tree, target.Signature} {
 +			payloadInfo, err := store.Info(ctx, payload.Digest)
 +			if err != nil {
-+				return fmt.Errorf(
++				return nil, true, fmt.Errorf(
 +					"read retained dm-verity payload %s for layer %s: %w",
 +					payload.Digest,
 +					layerDigest,
@@ -2580,17 +2152,17 @@ index 0000000000000000000000000000000000000000..0e0a592e34b0aad73487a1f55a3a80dd
 +				)
 +			}
 +			if payloadInfo.Size != payload.Size {
-+				return malformedDmverityReferrerError{fmt.Errorf(
++				return nil, true, fmt.Errorf(
 +					"retained dm-verity payload %s for layer %s has size %d, expected %d",
 +					payload.Digest,
 +					layerDigest,
 +					payloadInfo.Size,
 +					payload.Size,
-+				)}
++				)
 +			}
 +		}
 +	}
-+	return nil
++	return targets, true, nil
 +}
 +
 +// DmverityManifestHasSignedReferrer reports whether discovery retained a
@@ -2693,9 +2265,6 @@ index 0000000000000000000000000000000000000000..0e0a592e34b0aad73487a1f55a3a80dd
 +			children = append(children, child)
 +		}
 +	}
-+	if err := validateDmverityPayloads(ctx, store, referrer.layers); err != nil {
-+		return err
-+	}
 +
 +	// Keep the selected payloads reachable while the referrer is retained.
 +	labelChildren := images.SetChildrenLabels(store, images.HandlerFunc(
@@ -2709,7 +2278,7 @@ index 0000000000000000000000000000000000000000..0e0a592e34b0aad73487a1f55a3a80dd
 +	return nil
 +}
 diff --git a/plugins/diff/erofs/differ.go b/plugins/diff/erofs/differ.go
-index 926f6e8f13a3e1fe521e257bf33348d897755acb..8b4e65babc455f9e48610f5bea0b86ec3c0f758b 100644
+index 926f6e8f13..8b4e65babc 100644
 --- a/plugins/diff/erofs/differ.go
 +++ b/plugins/diff/erofs/differ.go
 @@ -34,6 +34,7 @@ import (
@@ -2762,7 +2331,7 @@ index 926f6e8f13a3e1fe521e257bf33348d897755acb..8b4e65babc455f9e48610f5bea0b86ec
  		}
 diff --git a/plugins/diff/erofs/signed_tar_index.go b/plugins/diff/erofs/signed_tar_index.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..fc5dfb4930d2366e09d0209dcb67d91758925765
+index 0000000000..fc5dfb4930
 --- /dev/null
 +++ b/plugins/diff/erofs/signed_tar_index.go
 @@ -0,0 +1,161 @@
@@ -2928,14 +2497,11 @@ index 0000000000000000000000000000000000000000..fc5dfb4930d2366e09d0209dcb67d917
 +	return err
 +}
 diff --git a/plugins/mount/erofs/plugin_linux.go b/plugins/mount/erofs/plugin_linux.go
-index ad96089660f2ef34effdf263011b71671b071563..e16a8ae730b86a129fda503b2eef073847e060cb 100644
+index ad96089660..3b60d6ecea 100644
 --- a/plugins/mount/erofs/plugin_linux.go
 +++ b/plugins/mount/erofs/plugin_linux.go
-@@ -24,12 +24,16 @@ import (
- 	"path/filepath"
- 	"runtime"
+@@ -26,10 +26,12 @@ import (
  	"strings"
-+	"sync/atomic"
  	"time"
  
 +	"github.com/containerd/go-dmverity/pkg/verity"
@@ -2943,57 +2509,23 @@ index ad96089660f2ef34effdf263011b71671b071563..e16a8ae730b86a129fda503b2eef0738
  	"github.com/containerd/platforms"
  	"github.com/containerd/plugin"
  	"github.com/containerd/plugin/registry"
-+	"github.com/moby/locker"
 +	"github.com/opencontainers/go-digest"
  
  	"github.com/containerd/containerd/v2/core/mount"
  	"github.com/containerd/containerd/v2/internal/dmverity"
-@@ -40,7 +44,15 @@ import (
- 	"golang.org/x/sys/unix"
- )
+@@ -42,6 +44,8 @@ import (
  
--var forceloop bool
-+var forceloop atomic.Bool
-+
-+const (
-+	signedDmverityDeviceNamePrefix = "containerd-erofs-signed-"
-+	ipeSecurityPath                = "/sys/kernel/security/ipe"
-+)
-+
-+// Signed mappers are shared across mount paths and handler instances.
-+var verityMapperLocks locker.Locker
+ var forceloop bool
  
++const signedDmverityDeviceNamePrefix = "containerd-erofs-signed-"
++
  type erofsMountHandler struct{}
  
-@@ -49,25 +61,58 @@ func NewErofsMountHandler() mount.Handler {
- 	return &erofsMountHandler{}
- }
+ // NewErofsMountHandler creates a new EROFS mount handler that supports dm-verity
+@@ -62,12 +66,41 @@ func (h *erofsMountHandler) Mount(ctx context.Context, m mount.Mount, mp string,
+ 		dmverity.Close(dmverityDevice)
+ 	}()
  
--func (h *erofsMountHandler) Mount(ctx context.Context, m mount.Mount, mp string, _ []mount.ActiveMount) (_ mount.ActiveMount, retErr error) {
-+func (h *erofsMountHandler) Mount(ctx context.Context, m mount.Mount, mp string, _ []mount.ActiveMount) (mount.ActiveMount, error) {
-+	return mountErofs(ctx, m, mp, ipeSecurityPath, setupSignedDmVerityDevice, mount.SetupLoop, doMount)
-+}
-+
-+func mountErofs(
-+	ctx context.Context,
-+	m mount.Mount,
-+	mp, ipePath string,
-+	setupSignedDevice func(context.Context, string, string, string, uint64, string) (string, string, error),
-+	setupLoop func(string, mount.LoopParams) (*os.File, error),
-+	mountFilesystem func(mount.Mount, string) error,
-+) (_ mount.ActiveMount, retErr error) {
- 	if m.Type != "erofs" {
- 		return mount.ActiveMount{}, errdefs.ErrNotImplemented
- 	}
- 
--	var dmverityDevice string
--	defer func() {
--		if retErr == nil || dmverityDevice == "" {
--			return
--		}
--		dmverity.Close(dmverityDevice)
--	}()
--
 -	// Parse dm-verity metadata path from mount options
 -	metadataPath := ""
 +	var (
@@ -3001,7 +2533,6 @@ index ad96089660f2ef34effdf263011b71671b071563..e16a8ae730b86a129fda503b2eef0738
 +		expectedRootHash        string
 +		expectedSignatureDigest string
 +		signedDmverity          bool
-+		auditRejection          error
 +	)
 +	// The EROFS snapshotter supplies the local dm-verity metadata path, root hash
 +	// and signature digest from snapshot labels that are populated during unpack
@@ -3037,38 +2568,21 @@ index ad96089660f2ef34effdf263011b71671b071563..e16a8ae730b86a129fda503b2eef0738
  		}
  	}
  
-@@ -83,8 +128,28 @@ func (h *erofsMountHandler) Mount(ctx context.Context, m mount.Mount, mp string,
+@@ -83,7 +116,12 @@ func (h *erofsMountHandler) Mount(ctx context.Context, m mount.Mount, mp string,
  			return mount.ActiveMount{}, fmt.Errorf("failed to read dm-verity metadata from %s: %w", metadataPath, err)
  		}
  
 -		devicePath, cleanupName, err := setupDmVerityDevice(ctx, m.Source, metadata)
--		dmverityDevice = cleanupName
 +		var devicePath, cleanupName string
 +		if signedDmverity {
-+			deviceName := signedMapperName(m.Source, expectedRootHash, expectedSignatureDigest)
-+			// A mounted filesystem pins the device; keep teardown out until the
-+			// mount succeeds or the failed attempt cleans up its own device.
-+			verityMapperLocks.Lock(deviceName)
-+			defer verityMapperLocks.Unlock(deviceName)
-+			devicePath, cleanupName, err = setupSignedDevice(ctx, m.Source, deviceName, expectedRootHash, metadata.HashOffset, expectedSignatureDigest)
-+			if errors.Is(err, verity.ErrSignatureRejected) && ipeInAuditMode(ipePath) {
-+				auditRejection = err
-+				log.G(ctx).WithField("source", m.Source).WithError(err).
-+					Warn("IPE audit mode: mounting EROFS without dm-verity after signature rejection")
-+				devicePath, err = m.Source, nil
-+			}
++			devicePath, cleanupName, err = setupSignedDmVerityDevice(ctx, m.Source, expectedRootHash, metadata.HashOffset, expectedSignatureDigest)
 +		} else {
 +			devicePath, cleanupName, err = setupDmVerityDevice(ctx, m.Source, metadata)
 +		}
-+		defer func() {
-+			if retErr != nil && cleanupName != "" {
-+				dmverity.Close(cleanupName)
-+			}
-+		}()
+ 		dmverityDevice = cleanupName
  		if err != nil {
  			return mount.ActiveMount{}, err
- 		}
-@@ -94,7 +159,10 @@ func (h *erofsMountHandler) Mount(ctx context.Context, m mount.Mount, mp string,
+@@ -94,7 +132,10 @@ func (h *erofsMountHandler) Mount(ctx context.Context, m mount.Mount, mp string,
  	filteredOptions := make([]string, 0, len(m.Options))
  	for _, v := range m.Options {
  		// Skip loop option (handled by loop device setup) and dmverity options (already processed)
@@ -3080,166 +2594,74 @@ index ad96089660f2ef34effdf263011b71671b071563..e16a8ae730b86a129fda503b2eef0738
  			continue
  		}
  		filteredOptions = append(filteredOptions, v)
-@@ -105,22 +173,30 @@ func (h *erofsMountHandler) Mount(ctx context.Context, m mount.Mount, mp string,
- 		return mount.ActiveMount{}, err
+@@ -106,11 +147,11 @@ func (h *erofsMountHandler) Mount(ctx context.Context, m mount.Mount, mp string,
  	}
  
-+	mountLayer := func() error {
-+		if auditRejection != nil && !ipeInAuditMode(ipePath) {
-+			return fmt.Errorf("IPE audit mode no longer confirmed before mount: %w", auditRejection)
-+		}
-+		return mountFilesystem(m, mp)
-+	}
-+
-+	requiresSignedMapper := signedDmverity && auditRejection == nil
  	err := error(unix.ENOTBLK)
 -	if !forceloop {
-+	if requiresSignedMapper || !forceloop.Load() {
++	if !forceloop || signedDmverity {
  		// Try to use file-backed mount feature if available (Linux 6.12+) first
--		err = doMount(m, mp)
-+		err = mountLayer()
+ 		err = doMount(m, mp)
  	}
 -	if errors.Is(err, unix.ENOTBLK) {
-+	if errors.Is(err, unix.ENOTBLK) && !requiresSignedMapper {
++	if errors.Is(err, unix.ENOTBLK) && !signedDmverity {
  		var loops []*os.File
  
  		// Never try to mount with raw files anymore if tried
--		forceloop = true
-+		forceloop.Store(true)
- 		params := mount.LoopParams{
- 			Readonly:  true,
- 			Autoclear: true,
- 		}
- 		// set up all loop devices
--		loop, err := mount.SetupLoop(m.Source, params)
-+		loop, err := setupLoop(m.Source, params)
- 		if err != nil {
- 			return mount.ActiveMount{}, err
- 		}
-@@ -135,7 +211,7 @@ func (h *erofsMountHandler) Mount(ctx context.Context, m mount.Mount, mp string,
- 		for i, v := range m.Options {
- 			// Convert raw files in `device=` into loop devices too
- 			if after, ok := strings.CutPrefix(v, "device="); ok {
--				loop, err := mount.SetupLoop(after, params)
-+				loop, err := setupLoop(after, params)
- 				if err != nil {
- 					return mount.ActiveMount{}, err
- 				}
-@@ -143,7 +219,7 @@ func (h *erofsMountHandler) Mount(ctx context.Context, m mount.Mount, mp string,
- 				loops = append(loops, loop)
- 			}
- 		}
--		err = doMount(m, mp)
-+		err = mountLayer()
- 		if err != nil {
- 			return mount.ActiveMount{}, err
- 		}
-@@ -159,6 +235,25 @@ func (h *erofsMountHandler) Mount(ctx context.Context, m mount.Mount, mp string,
- 	}, nil
- }
- 
-+// IPE also exposes enforce=0 when no policy is active. Require both.
-+func ipeInAuditMode(root string) bool {
-+	policies, err := os.ReadDir(filepath.Join(root, "policies"))
-+	if err != nil {
-+		return false
-+	}
-+	for _, policy := range policies {
-+		if !policy.IsDir() {
-+			continue
-+		}
-+		active, err := os.ReadFile(filepath.Join(root, "policies", policy.Name(), "active"))
-+		if err == nil && strings.TrimSpace(string(active)) == "1" {
-+			enforce, err := os.ReadFile(filepath.Join(root, "enforce"))
-+			return err == nil && strings.TrimSpace(string(enforce)) == "0"
-+		}
-+	}
-+	return false
-+}
-+
- // setupDmVerityDevice creates or reuses a dm-verity device for the given EROFS source.
- // It returns the device path to mount from, and a cleanup name (non-empty only when
- // a new device was created, so the caller can close it on error).
-@@ -205,6 +300,78 @@ func setupDmVerityDevice(ctx context.Context, source string, metadata *dmverity.
+@@ -205,6 +246,52 @@ func setupDmVerityDevice(ctx context.Context, source string, metadata *dmverity.
  	return devicePath, "", nil
  }
  
-+func signedMapperName(source, expectedRootHash, expectedSignatureDigest string) string {
-+	snapshotID := filepath.Base(filepath.Dir(filepath.Clean(source)))
-+	verityIdentity := digest.FromString(expectedRootHash + "-" + expectedSignatureDigest).Encoded()[:32]
-+	return signedDmverityDeviceNamePrefix + snapshotID + "-" + verityIdentity
-+}
-+
-+// setupSignedDmVerityDevice creates or reuses a signed mapper for a layer.
-+func setupSignedDmVerityDevice(ctx context.Context, source, deviceName, expectedRootHash string, hashOffset uint64, expectedSignatureDigest string) (devicePath string, cleanupName string, err error) {
++// setupSignedDmVerityDevice creates or reuses one signed mapper for a layer.
++func setupSignedDmVerityDevice(ctx context.Context, source, expectedRootHash string, hashOffset uint64, expectedSignatureDigest string) (devicePath string, cleanupName string, err error) {
 +	supported, err := dmverity.IsSupported()
 +	if err != nil || !supported {
 +		return "", "", fmt.Errorf("layer requires dm-verity but system doesn't support it (dm_verity module not loaded): %w", err)
 +	}
 +
++	snapshotID := filepath.Base(filepath.Dir(filepath.Clean(source)))
++	verityIdentity := digest.FromString(expectedRootHash + "-" + expectedSignatureDigest).Encoded()[:32]
++	deviceName := signedDmverityDeviceNamePrefix + snapshotID + "-" + verityIdentity
 +	devicePath = dmverity.DevicePath(deviceName)
-+	signature, err := dmverity.ReadVerifiedSignature(source, expectedSignatureDigest)
++	signatureFile, err := dmveritySignatureFile(source)
 +	if err != nil {
 +		return "", "", err
 +	}
-+	_, err = dmverity.OpenSigned(source, deviceName, source, expectedRootHash, hashOffset, signature)
-+	if errors.Is(err, verity.ErrSignatureRejected) {
-+		return "", "", fmt.Errorf("failed to open signed dm-verity device: %w", err)
-+	}
 +
-+	waited, statErr := statMapperNode(ctx, devicePath, err)
++	// Try creation first, then verify an existing mapper for reuse, as in the unsigned path.
++	_, err = dmverity.OpenSigned(source, deviceName, source, expectedRootHash, hashOffset, signatureFile)
 +	if err == nil {
-+		if statErr != nil {
-+			return "", deviceName, statErr
++		if waitErr := waitForDevice(devicePath); waitErr != nil {
++			return "", deviceName, waitErr
 +		}
-+		log.G(ctx).WithField("device", devicePath).Debug("dm-verity device created successfully")
++		log.G(ctx).WithField("device", devicePath).Debug("signed dm-verity device created successfully")
 +		return devicePath, deviceName, nil
 +	}
-+	if statErr != nil {
-+		log.G(ctx).WithField("device", devicePath).WithError(statErr).Debug("dm-verity device unavailable for reuse")
-+		return "", "", fmt.Errorf("failed to open dm-verity device: %w", err)
++
++	if _, statErr := os.Stat(devicePath); statErr != nil {
++		return "", "", fmt.Errorf("failed to open signed dm-verity device: %w", err)
 +	}
 +	if verifyErr := dmverity.VerifySignedDevice(deviceName, expectedRootHash); verifyErr != nil {
-+		return "", "", fmt.Errorf("existing dm-verity device %q verification failed: %w", deviceName, verifyErr)
++		return "", "", fmt.Errorf("existing signed dm-verity device %q verification failed: %w", deviceName, verifyErr)
 +	}
-+	if waited {
-+		log.G(ctx).WithField("device", devicePath).Info("dm-verity device appeared after create contention and was verified for reuse")
-+	}
-+	log.G(ctx).WithField("device", devicePath).Debug("dm-verity device already exists and is verified, reusing")
++	log.G(ctx).WithField("device", devicePath).Debug("signed dm-verity device already exists and is verified, reusing")
 +	return devicePath, "", nil
 +}
 +
-+// statMapperNode waits for a missing node only after a successful or duplicate
-+// create: the kernel can reserve the mapper name before its node is visible.
-+// The caller still verifies the mapper's root hash and signing mode before reuse.
-+func statMapperNode(ctx context.Context, devicePath string, openErr error) (waited bool, err error) {
-+	_, err = os.Stat(devicePath)
-+	if !errors.Is(err, os.ErrNotExist) || (openErr != nil && !errors.Is(openErr, verity.ErrDeviceCreateBusy)) {
-+		return false, err
++// dmveritySignatureFile checks readability and nonempty contents before mapper reuse.
++func dmveritySignatureFile(source string) (string, error) {
++	signatureFile := dmverity.SignaturePath(source)
++	_, err := verity.ReadSignatureFile(signatureFile)
++	if err != nil {
++		return "", fmt.Errorf("read dm-verity signature %q: %w", signatureFile, err)
 +	}
-+
-+	ctx, cancel := context.WithTimeout(ctx, time.Second)
-+	defer cancel()
-+	ticker := time.NewTicker(10 * time.Millisecond)
-+	defer ticker.Stop()
-+	for {
-+		select {
-+		case <-ctx.Done():
-+		case <-ticker.C:
-+		}
-+		if ctx.Err() != nil {
-+			return true, fmt.Errorf("wait for mapper node %q: %w: %w", devicePath, ctx.Err(), err)
-+		}
-+		if _, err = os.Stat(devicePath); !errors.Is(err, os.ErrNotExist) {
-+			return true, err
-+		}
-+	}
++	return signatureFile, nil
 +}
 +
  // waitForDevice polls for the device node to appear, returning an error if it
  // does not appear within a reasonable timeout.
  func waitForDevice(devicePath string) error {
-@@ -234,16 +401,27 @@ func doMount(m mount.Mount, target string) error {
+@@ -234,16 +321,23 @@ func doMount(m mount.Mount, target string) error {
  
  func (h *erofsMountHandler) Unmount(ctx context.Context, path string) error {
  	// Check what's currently mounted to determine if dm-verity device cleanup is needed
@@ -3253,14 +2675,10 @@ index ad96089660f2ef34effdf263011b71671b071563..e16a8ae730b86a129fda503b2eef0738
  		source := mountInfo.Source
  		if strings.HasPrefix(source, "/dev/mapper/containerd-erofs-") {
  			deviceName = strings.TrimPrefix(source, "/dev/mapper/")
-+			signedDmverity = strings.HasPrefix(deviceName, signedDmverityDeviceNamePrefix)
++			signedDmverity = strings.HasPrefix(source, dmverity.DevicePath(signedDmverityDeviceNamePrefix))
  		}
  	}
  
-+	if signedDmverity {
-+		verityMapperLocks.Lock(deviceName)
-+		defer verityMapperLocks.Unlock(deviceName)
-+	}
  	err = mount.Unmount(path, 0)
 +	if signedDmverity && err != nil {
 +		return err
@@ -3269,7 +2687,7 @@ index ad96089660f2ef34effdf263011b71671b071563..e16a8ae730b86a129fda503b2eef0738
  	if deviceName != "" {
  		log.G(ctx).WithFields(log.Fields{
 diff --git a/plugins/mount/fsview/erofs/erofs.go b/plugins/mount/fsview/erofs/erofs.go
-index 8039b33500ebe8049b9ce230c32c78177abb4a03..5b85e7efb226ed9f34a09d5fa6c8bdb5302babbb 100644
+index 8039b33500..5b85e7efb2 100644
 --- a/plugins/mount/fsview/erofs/erofs.go
 +++ b/plugins/mount/fsview/erofs/erofs.go
 @@ -25,6 +25,7 @@ import (
@@ -3298,10 +2716,20 @@ index 8039b33500ebe8049b9ce230c32c78177abb4a03..5b85e7efb226ed9f34a09d5fa6c8bdb5
  	if err != nil {
  		return nil, err
 diff --git a/plugins/snapshots/erofs/erofs.go b/plugins/snapshots/erofs/erofs.go
-index c393bad3de6c72c3ea9522bc03ebfbf9291bbd8e..a524405caf0706167e6355705f9a9a750f65419f 100644
+index c393bad3de..2509011457 100644
 --- a/plugins/snapshots/erofs/erofs.go
 +++ b/plugins/snapshots/erofs/erofs.go
-@@ -34,6 +34,7 @@ import (
+@@ -26,7 +26,9 @@ import (
+ 
+ 	"github.com/containerd/continuity/fs"
+ 	"github.com/containerd/errdefs"
++	"github.com/containerd/go-dmverity/pkg/verity"
+ 	"github.com/containerd/log"
++	"github.com/opencontainers/go-digest"
+ 
+ 	"github.com/containerd/containerd/v2/core/mount"
+ 	"github.com/containerd/containerd/v2/core/snapshots"
+@@ -34,6 +36,7 @@ import (
  	"github.com/containerd/containerd/v2/internal/dmverity"
  	"github.com/containerd/containerd/v2/internal/fsverity"
  	"github.com/containerd/containerd/v2/internal/userns"
@@ -3309,7 +2737,7 @@ index c393bad3de6c72c3ea9522bc03ebfbf9291bbd8e..a524405caf0706167e6355705f9a9a75
  )
  
  const snapshotTempDirPrefix = "new-"
-@@ -53,6 +54,8 @@ type SnapshotterConfig struct {
+@@ -53,6 +56,8 @@ type SnapshotterConfig struct {
  	remapIDs    bool
  	// dmverityMode controls dm-verity behavior: "auto" (use if .dmverity exists), "on" (require .dmverity), "off" (disable)
  	dmverityMode string
@@ -3318,7 +2746,7 @@ index c393bad3de6c72c3ea9522bc03ebfbf9291bbd8e..a524405caf0706167e6355705f9a9a75
  }
  
  // Opt is an option to configure the erofs snapshotter
-@@ -93,6 +96,13 @@ func WithDmverityMode(mode string) Opt {
+@@ -93,6 +98,13 @@ func WithDmverityMode(mode string) Opt {
  	}
  }
  
@@ -3332,7 +2760,7 @@ index c393bad3de6c72c3ea9522bc03ebfbf9291bbd8e..a524405caf0706167e6355705f9a9a75
  // WithDefaultSize creates a default size writable layer for active snapshots
  func WithDefaultSize(size int64) Opt {
  	return func(config *SnapshotterConfig) {
-@@ -114,16 +124,17 @@ type MetaStore interface {
+@@ -114,16 +126,17 @@ type MetaStore interface {
  }
  
  type snapshotter struct {
@@ -3360,7 +2788,7 @@ index c393bad3de6c72c3ea9522bc03ebfbf9291bbd8e..a524405caf0706167e6355705f9a9a75
  }
  
  // NewSnapshotter returns a Snapshotter which uses EROFS+OverlayFS. The layers
-@@ -143,14 +154,17 @@ func NewSnapshotter(root string, opts ...Opt) (snapshots.Snapshotter, error) {
+@@ -143,14 +156,17 @@ func NewSnapshotter(root string, opts ...Opt) (snapshots.Snapshotter, error) {
  	if config.dmverityMode != "auto" && config.dmverityMode != "on" && config.dmverityMode != "off" {
  		return nil, fmt.Errorf("invalid dmverity_mode %q: must be \"auto\", \"on\", or \"off\"", config.dmverityMode)
  	}
@@ -3380,7 +2808,7 @@ index c393bad3de6c72c3ea9522bc03ebfbf9291bbd8e..a524405caf0706167e6355705f9a9a75
  		}
  	}
  
-@@ -191,16 +205,17 @@ func NewSnapshotter(root string, opts ...Opt) (snapshots.Snapshotter, error) {
+@@ -191,16 +207,17 @@ func NewSnapshotter(root string, opts ...Opt) (snapshots.Snapshotter, error) {
  	}
  
  	return &snapshotter{
@@ -3408,7 +2836,7 @@ index c393bad3de6c72c3ea9522bc03ebfbf9291bbd8e..a524405caf0706167e6355705f9a9a75
  	}, nil
  }
  
-@@ -346,11 +361,24 @@ func (s *snapshotter) applyDmverityPolicy(layerBlob string) (string, error) {
+@@ -346,11 +363,24 @@ func (s *snapshotter) applyDmverityPolicy(layerBlob string) (string, error) {
  }
  
  // createErofsMount creates a mount specification for an EROFS layer.
@@ -3436,7 +2864,7 @@ index c393bad3de6c72c3ea9522bc03ebfbf9291bbd8e..a524405caf0706167e6355705f9a9a75
  		return mount.Mount{}, err
  	} else if dmverityOpt != "" {
  		options = append(options, dmverityOpt)
-@@ -363,7 +391,21 @@ func (s *snapshotter) createErofsMount(layerBlob string) (mount.Mount, error) {
+@@ -363,7 +393,21 @@ func (s *snapshotter) createErofsMount(layerBlob string) (mount.Mount, error) {
  	}, nil
  }
  
@@ -3459,7 +2887,7 @@ index c393bad3de6c72c3ea9522bc03ebfbf9291bbd8e..a524405caf0706167e6355705f9a9a75
  	var options []string
  
  	if len(snap.ParentIDs) == 0 {
-@@ -376,7 +418,7 @@ func (s *snapshotter) mounts(snap storage.Snapshot, info snapshots.Info) ([]moun
+@@ -376,7 +420,7 @@ func (s *snapshotter) mounts(snap storage.Snapshot, info snapshots.Info) ([]moun
  					return nil, err
  				}
  			}
@@ -3468,7 +2896,7 @@ index c393bad3de6c72c3ea9522bc03ebfbf9291bbd8e..a524405caf0706167e6355705f9a9a75
  			if err != nil {
  				return nil, fmt.Errorf("failed to create erofs mount: %w", err)
  			}
-@@ -462,7 +504,7 @@ func (s *snapshotter) mounts(snap storage.Snapshot, info snapshots.Info) ([]moun
+@@ -462,7 +506,7 @@ func (s *snapshotter) mounts(snap storage.Snapshot, info snapshots.Info) ([]moun
  		if err != nil {
  			return nil, err
  		}
@@ -3477,7 +2905,7 @@ index c393bad3de6c72c3ea9522bc03ebfbf9291bbd8e..a524405caf0706167e6355705f9a9a75
  		if err != nil {
  			return nil, fmt.Errorf("failed to create erofs mount: %w", err)
  		}
-@@ -472,12 +514,24 @@ func (s *snapshotter) mounts(snap storage.Snapshot, info snapshots.Info) ([]moun
+@@ -472,12 +516,24 @@ func (s *snapshotter) mounts(snap storage.Snapshot, info snapshots.Info) ([]moun
  	// first marks the start of the lowerdir range. A merged fsmeta ends the
  	// range but never moves its start: lowers stacked above it stay in range.
  	first := len(mounts)
@@ -3505,7 +2933,7 @@ index c393bad3de6c72c3ea9522bc03ebfbf9291bbd8e..a524405caf0706167e6355705f9a9a75
  		}
  
  		layerBlob, err := s.lowerPath(snap.ParentIDs[i])
-@@ -485,7 +539,7 @@ func (s *snapshotter) mounts(snap storage.Snapshot, info snapshots.Info) ([]moun
+@@ -485,7 +541,7 @@ func (s *snapshotter) mounts(snap storage.Snapshot, info snapshots.Info) ([]moun
  			return nil, err
  		}
  
@@ -3514,7 +2942,7 @@ index c393bad3de6c72c3ea9522bc03ebfbf9291bbd8e..a524405caf0706167e6355705f9a9a75
  		if err != nil {
  			return nil, fmt.Errorf("failed to create erofs mount for parent %s: %w", snap.ParentIDs[i], err)
  		}
-@@ -527,9 +581,11 @@ func (s *snapshotter) mounts(snap storage.Snapshot, info snapshots.Info) ([]moun
+@@ -527,9 +583,11 @@ func (s *snapshotter) mounts(snap storage.Snapshot, info snapshots.Info) ([]moun
  
  func (s *snapshotter) createSnapshot(ctx context.Context, kind snapshots.Kind, key, parent string, opts []snapshots.Opt) (_ []mount.Mount, err error) {
  	var (
@@ -3529,7 +2957,7 @@ index c393bad3de6c72c3ea9522bc03ebfbf9291bbd8e..a524405caf0706167e6355705f9a9a75
  	)
  
  	defer func() {
-@@ -564,6 +620,10 @@ func (s *snapshotter) createSnapshot(ctx context.Context, kind snapshots.Kind, k
+@@ -564,6 +622,10 @@ func (s *snapshotter) createSnapshot(ctx context.Context, kind snapshots.Kind, k
  		if err != nil {
  			return fmt.Errorf("failed to get snapshot info: %w", err)
  		}
@@ -3540,7 +2968,7 @@ index c393bad3de6c72c3ea9522bc03ebfbf9291bbd8e..a524405caf0706167e6355705f9a9a75
  
  		// In non-block mode, set the ownership of the upperdir so that
  		// user-namespace-remapped containers can write to it.
-@@ -620,12 +680,13 @@ func (s *snapshotter) createSnapshot(ctx context.Context, kind snapshots.Kind, k
+@@ -620,12 +682,13 @@ func (s *snapshotter) createSnapshot(ctx context.Context, kind snapshots.Kind, k
  			return fmt.Errorf("failed to rename: %w", err)
  		}
  		td = ""
@@ -3556,7 +2984,7 @@ index c393bad3de6c72c3ea9522bc03ebfbf9291bbd8e..a524405caf0706167e6355705f9a9a75
  }
  
  func (s *snapshotter) Prepare(ctx context.Context, key, parent string, opts ...snapshots.Opt) ([]mount.Mount, error) {
-@@ -673,28 +734,87 @@ func (s *snapshotter) commitBlock(ctx context.Context, layerBlob string, id stri
+@@ -673,28 +736,97 @@ func (s *snapshotter) commitBlock(ctx context.Context, layerBlob string, id stri
  	return nil
  }
  
@@ -3596,8 +3024,18 @@ index c393bad3de6c72c3ea9522bc03ebfbf9291bbd8e..a524405caf0706167e6355705f9a9a75
 +	if !strings.EqualFold(metadata.RootHash, rootHash) {
 +		return fmt.Errorf("dm-verity metadata root hash %q does not match signed identity %q", metadata.RootHash, rootHash)
 +	}
-+	_, err = dmverity.ReadVerifiedSignature(layerBlob, signatureDigest)
-+	return err
++	expected, err := digest.Parse(signatureDigest)
++	if err != nil {
++		return err
++	}
++	signature, err := verity.ReadSignatureFile(dmverity.SignaturePath(layerBlob))
++	if err != nil {
++		return err
++	}
++	if actual := expected.Algorithm().FromBytes(signature); actual != expected {
++		return fmt.Errorf("dm-verity signature digest %s does not match signed identity %s", actual, expected)
++	}
++	return nil
 +}
 +
  func (s *snapshotter) Commit(ctx context.Context, name, key string, opts ...snapshots.Opt) error {
@@ -3645,7 +3083,7 @@ index c393bad3de6c72c3ea9522bc03ebfbf9291bbd8e..a524405caf0706167e6355705f9a9a75
  		if cerr := s.commitBlock(ctx, layerBlob, id); cerr != nil {
  			if errdefs.IsNotImplemented(cerr) {
  				return err
-@@ -702,6 +822,11 @@ func (s *snapshotter) Commit(ctx context.Context, name, key string, opts ...snap
+@@ -702,6 +834,11 @@ func (s *snapshotter) Commit(ctx context.Context, name, key string, opts ...snap
  			return cerr
  		}
  	}
@@ -3657,7 +3095,7 @@ index c393bad3de6c72c3ea9522bc03ebfbf9291bbd8e..a524405caf0706167e6355705f9a9a75
  
  	// Enable fsverity on the EROFS layer if configured
  	if s.enableFsverity {
-@@ -734,7 +859,24 @@ func (s *snapshotter) Commit(ctx context.Context, name, key string, opts ...snap
+@@ -734,7 +871,24 @@ func (s *snapshotter) Commit(ctx context.Context, name, key string, opts ...snap
  		if err != nil {
  			return err
  		}
@@ -3683,7 +3121,7 @@ index c393bad3de6c72c3ea9522bc03ebfbf9291bbd8e..a524405caf0706167e6355705f9a9a75
  			return fmt.Errorf("failed to commit snapshot %s: %w", key, err)
  		}
  		return nil
-@@ -742,8 +884,11 @@ func (s *snapshotter) Commit(ctx context.Context, name, key string, opts ...snap
+@@ -742,8 +896,11 @@ func (s *snapshotter) Commit(ctx context.Context, name, key string, opts ...snap
  }
  
  func (s *snapshotter) Mounts(ctx context.Context, key string) (_ []mount.Mount, err error) {
@@ -3697,7 +3135,7 @@ index c393bad3de6c72c3ea9522bc03ebfbf9291bbd8e..a524405caf0706167e6355705f9a9a75
  	if err := s.ms.WithTransaction(ctx, false, func(ctx context.Context) error {
  		snap, err = storage.GetSnapshot(ctx, key)
  		if err != nil {
-@@ -754,11 +899,15 @@ func (s *snapshotter) Mounts(ctx context.Context, key string) (_ []mount.Mount,
+@@ -754,11 +911,15 @@ func (s *snapshotter) Mounts(ctx context.Context, key string) (_ []mount.Mount,
  		if err != nil {
  			return fmt.Errorf("failed to get snapshot info: %w", err)
  		}
@@ -3714,60 +3152,11 @@ index c393bad3de6c72c3ea9522bc03ebfbf9291bbd8e..a524405caf0706167e6355705f9a9a75
  }
  
  func (s *snapshotter) getCleanupDirectories(ctx context.Context) ([]string, error) {
-diff --git a/plugins/snapshots/erofs/erofs_linux_test.go b/plugins/snapshots/erofs/erofs_linux_test.go
-index 8a91fdd218d8bfc8096d81def9b39f6233c1fecc..1a226339ce5a3a847ddcda071d09049ccd9242c0 100644
---- a/plugins/snapshots/erofs/erofs_linux_test.go
-+++ b/plugins/snapshots/erofs/erofs_linux_test.go
-@@ -432,7 +432,7 @@ func TestCreateErofsMount(t *testing.T) {
- 	}
- 
- 	t.Run("creates regular erofs mount", func(t *testing.T) {
--		m, err := s.createErofsMount(layerBlob)
-+		m, err := s.createErofsMount(layerBlob, nil)
- 		require.NoError(t, err)
- 
- 		assert.Equal(t, "erofs", m.Type)
-@@ -445,7 +445,7 @@ func TestCreateErofsMount(t *testing.T) {
- 		s.dmverityMode = "on"
- 		createDmverityMetadata(t, layerBlob)
- 
--		m, err := s.createErofsMount(layerBlob)
-+		m, err := s.createErofsMount(layerBlob, nil)
- 		require.NoError(t, err)
- 		// Mount type is always "erofs" - dm-verity detection happens in mount handler
- 		assert.Equal(t, "erofs", m.Type)
-@@ -464,7 +464,7 @@ func TestCreateErofsMount(t *testing.T) {
- 
- 		s.dmverityMode = "off"
- 
--		m, err := s.createErofsMount(layerBlob)
-+		m, err := s.createErofsMount(layerBlob, nil)
- 		require.NoError(t, err)
- 
- 		assert.Equal(t, "erofs", m.Type)
-@@ -839,7 +839,7 @@ func TestMountsWithMergedFsMeta(t *testing.T) {
- 	snap := storage.Snapshot{Kind: snapshots.KindView, ParentIDs: parents}
- 	info := snapshots.Info{}
- 
--	mounts, err := s.mounts(snap, info)
-+	mounts, err := s.mounts(snap, info, make([]snapshots.Info, len(parents)))
- 	require.NoError(t, err)
- 
- 	// Expect: [erofs(p0), erofs(p1), erofs(fsmeta p2, device=p3,p2), overlay]
-@@ -884,7 +884,7 @@ func TestMountsWithMergedFsMetaOnTopParent(t *testing.T) {
- 	snap := storage.Snapshot{Kind: snapshots.KindView, ParentIDs: parents}
- 	info := snapshots.Info{}
- 
--	mounts, err := s.mounts(snap, info)
-+	mounts, err := s.mounts(snap, info, make([]snapshots.Info, len(parents)))
- 	require.NoError(t, err)
- 
- 	require.Len(t, mounts, 2)
 diff --git a/plugins/snapshots/erofs/plugin/plugin.go b/plugins/snapshots/erofs/plugin/plugin.go
-index d7f4697b169c0cdab1082359bb77b8abbad36236..f9a389a73ae246edf37cf47a07f691881a04a7bd 100644
+index cb297034d8..2074d2d84f 100644
 --- a/plugins/snapshots/erofs/plugin/plugin.go
 +++ b/plugins/snapshots/erofs/plugin/plugin.go
-@@ -59,6 +59,9 @@ type Config struct {
+@@ -56,6 +56,9 @@ type Config struct {
  	// DmverityMode controls dm-verity behavior: "auto" (use if available), "on" (require), "off" (disable)
  	// Linux only
  	DmverityMode string `toml:"dmverity_mode"`
@@ -3777,7 +3166,7 @@ index d7f4697b169c0cdab1082359bb77b8abbad36236..f9a389a73ae246edf37cf47a07f69188
  }
  
  // snapshotterPlatforms returns the platforms this snapshotter advertises: the
-@@ -129,6 +132,10 @@ func init() {
+@@ -122,6 +125,10 @@ func init() {
  
  			ic.Meta.Exports[plugins.SnapshotterRootDir] = root
  			ic.Meta.Capabilities = append(ic.Meta.Capabilities, "rebase")
@@ -3789,7 +3178,7 @@ index d7f4697b169c0cdab1082359bb77b8abbad36236..f9a389a73ae246edf37cf47a07f69188
  		},
  	})
 diff --git a/plugins/transfer/plugin.go b/plugins/transfer/plugin.go
-index 3fac37650ca122a6623b5d7b76dea6f1bcdc1abe..984a78a41af706b6a698cb7a325f26eac0526204 100644
+index 3fac37650c..8818c0ea19 100644
 --- a/plugins/transfer/plugin.go
 +++ b/plugins/transfer/plugin.go
 @@ -17,8 +17,10 @@
@@ -3834,7 +3223,7 @@ index 3fac37650ca122a6623b5d7b76dea6f1bcdc1abe..984a78a41af706b6a698cb7a325f26ea
  			lc.RegistryConfigPath = config.RegistryConfigPath
  			lc.DuplicationSuppressor = kmutex.New()
  
-@@ -101,6 +107,32 @@ func init() {
+@@ -101,6 +107,31 @@ func init() {
  	})
  }
  
@@ -3847,17 +3236,16 @@ index 3fac37650ca122a6623b5d7b76dea6f1bcdc1abe..984a78a41af706b6a698cb7a325f26ea
 +			break
 +		}
 +	}
-+	lc.PullHandlerWrapper = func(_ context.Context, fetcher remotes.Fetcher, store content.Store, requestHasUnpack bool, unpackPlatforms []unpack.Platform) (func(images.Handler) images.Handler, func(context.Context) error, error) {
++	lc.PullHandlerWrapper = func(_ context.Context, fetcher remotes.Fetcher, store content.Store, requestHasUnpack bool, unpackPlatforms []unpack.Platform) (func(images.Handler) images.Handler, error) {
 +		for _, up := range unpackPlatforms {
 +			if slices.Contains(up.SnapshotterCapabilities, plugins.CapabilityDmverityReferrers) {
-+				wrapper, finish := snpkg.DmverityUnpackHandlers(fetcher, store)
-+				return wrapper, finish, nil
++				return snpkg.AppendSignatureHandlerWrapper(fetcher, store), nil
 +			}
 +		}
 +		if fetchRetention && !requestHasUnpack {
-+			return snpkg.AppendSignatureHandlerWrapper(fetcher, store), nil, nil
++			return snpkg.AppendSignatureHandlerWrapper(fetcher, store), nil
 +		}
-+		return nil, nil, nil
++		return nil, nil
 +	}
 +	if fetchRetention {
 +		ic.Meta.Capabilities = append(ic.Meta.Capabilities, plugins.CapabilityDmverityReferrers)
@@ -3867,7 +3255,7 @@ index 3fac37650ca122a6623b5d7b76dea6f1bcdc1abe..984a78a41af706b6a698cb7a325f26ea
  func configureUnpackPlatforms(ic *plugin.InitContext, ms *metadata.DB, config *transferConfig, lc *local.TransferConfig) error {
  	// If UnpackConfiguration is not defined, set the default.
  	// If UnpackConfiguration is defined and empty, ignore.
-@@ -159,6 +191,11 @@ func configureUnpackPlatforms(ic *plugin.InitContext, ms *metadata.DB, config *t
+@@ -159,6 +190,11 @@ func configureUnpackPlatforms(ic *plugin.InitContext, ms *metadata.DB, config *t
  			ConfigType:              uc.ConfigType,
  			LayerTypes:              uc.LayerTypes,
  		}
@@ -3880,7 +3268,7 @@ index 3fac37650ca122a6623b5d7b76dea6f1bcdc1abe..984a78a41af706b6a698cb7a325f26ea
  	}
  	return nil
 diff --git a/plugins/types.go b/plugins/types.go
-index 1f67d000743f0fac9495487f3afa007e844a90d5..a96e20d50b26dba59b8e26b9e75eadfdda62c9e7 100644
+index 1f67d00074..a96e20d50b 100644
 --- a/plugins/types.go
 +++ b/plugins/types.go
 @@ -111,3 +111,7 @@ const (
@@ -3892,7 +3280,7 @@ index 1f67d000743f0fac9495487f3afa007e844a90d5..a96e20d50b26dba59b8e26b9e75eadfd
 +	CapabilityDmverityReferrers = "dmverity-referrers"
 +)
 diff --git a/vendor/github.com/containerd/go-dmverity/pkg/verity/verity.go b/vendor/github.com/containerd/go-dmverity/pkg/verity/verity.go
-index eaf80d8edeaf5b77d469ec98ceb7a704dbd4a9c6..61a0aec72f3e82c9e6c33c3345fb2d897a315a36 100644
+index eaf80d8ede..df8fa01dc0 100644
 --- a/vendor/github.com/containerd/go-dmverity/pkg/verity/verity.go
 +++ b/vendor/github.com/containerd/go-dmverity/pkg/verity/verity.go
 @@ -21,6 +21,7 @@ import (
@@ -3937,59 +3325,16 @@ index eaf80d8edeaf5b77d469ec98ceb7a704dbd4a9c6..61a0aec72f3e82c9e6c33c3345fb2d89
  func validateParams(params *Params, digestSize int) error {
  	if params == nil {
  		return errors.New("verity: nil params")
-@@ -334,10 +362,26 @@ func GetHashTreeSize(params *Params) (uint64, error) {
- }
- 
- func Open(params *Params, name, dataDevice, hashDevice string, rootHash []byte, signatureFile string, flags []string) (string, error) {
-+	var signatureData []byte
-+	if signatureFile != "" {
-+		var err error
-+		signatureData, err = ReadSignatureFile(signatureFile)
-+		if err != nil {
-+			return "", fmt.Errorf("failed to read signature file: %w", err)
-+		}
-+	}
-+	return OpenWithSignature(params, name, dataDevice, hashDevice, rootHash, signatureData, flags)
-+}
-+
-+// OpenWithSignature sets up verity using the supplied signature bytes. A nil
-+// signature opens a mapping without root hash signature verification.
-+func OpenWithSignature(params *Params, name, dataDevice, hashDevice string, rootHash, signatureData []byte, flags []string) (string, error) {
- 	var keyDesc string
--	var keyID keyring.KeySerial
- 
--	if signatureFile != "" {
-+	if signatureData != nil {
-+		if len(signatureData) == 0 || len(signatureData) > MaxSignatureSize {
-+			return "", fmt.Errorf("invalid signature size %d", len(signatureData))
-+		}
- 		if err := keyring.CheckKeyringSupport(); err != nil {
- 			return "", fmt.Errorf("signature verification requires kernel keyring support: %w", err)
- 		}
-@@ -354,12 +398,7 @@ func Open(params *Params, name, dataDevice, hashDevice string, rootHash []byte,
- 		return "", err
+@@ -355,7 +383,7 @@ func Open(params *Params, name, dataDevice, hashDevice string, rootHash []byte,
  	}
  
--	if signatureFile != "" {
+ 	if signatureFile != "" {
 -		signatureData, err := os.ReadFile(signatureFile)
--		if err != nil {
--			return "", fmt.Errorf("failed to read signature file: %w", err)
--		}
--
-+	if signatureData != nil {
- 		uuidStr := ""
- 		if params.UUID != ([16]byte{}) {
- 			uuidStr = fmt.Sprintf("%x-%x-%x-%x-%x",
-@@ -373,7 +412,7 @@ func Open(params *Params, name, dataDevice, hashDevice string, rootHash []byte,
- 			keyDesc = fmt.Sprintf("cryptsetup:%s", name)
- 		}
- 
--		keyID, err = keyring.AddKeyToThreadKeyring("user", keyDesc, signatureData)
-+		keyID, err := keyring.AddKeyToThreadKeyring("user", keyDesc, signatureData)
++		signatureData, err := ReadSignatureFile(signatureFile)
  		if err != nil {
- 			return "", fmt.Errorf("failed to load signature into keyring: %w", err)
+ 			return "", fmt.Errorf("failed to read signature file: %w", err)
  		}
-@@ -415,17 +454,6 @@ func Open(params *Params, name, dataDevice, hashDevice string, rootHash []byte,
+@@ -415,17 +443,6 @@ func Open(params *Params, name, dataDevice, hashDevice string, rootHash []byte,
  	}
  	defer c.Close()
  
@@ -4007,7 +3352,7 @@ index eaf80d8edeaf5b77d469ec98ceb7a704dbd4a9c6..61a0aec72f3e82c9e6c33c3345fb2d89
  	target := dm.Target{
  		SectorStart: 0,
  		Length:      lengthSectors,
-@@ -433,20 +461,10 @@ func Open(params *Params, name, dataDevice, hashDevice string, rootHash []byte,
+@@ -433,20 +450,13 @@ func Open(params *Params, name, dataDevice, hashDevice string, rootHash []byte,
  		Params:      targetParams,
  	}
  
@@ -4018,11 +3363,12 @@ index eaf80d8edeaf5b77d469ec98ceb7a704dbd4a9c6..61a0aec72f3e82c9e6c33c3345fb2d89
 -
 -	if err := c.SuspendDevice(name, false); err != nil {
 -		_ = c.RemoveDevice(name)
--		if signatureFile != "" && errors.Is(err, unix.EKEYREJECTED) {
++	if err := activateDevice(c, name, target); err != nil {
+ 		if signatureFile != "" && errors.Is(err, unix.EKEYREJECTED) {
 -			return "", fmt.Errorf("signature verification failed: key rejected by kernel (check trusted keyring)")
--		}
++			return "", fmt.Errorf("signature verification failed: key rejected by kernel (check trusted keyring): %w", err)
+ 		}
 -		return "", fmt.Errorf("resume device: %w", err)
-+	if err := activateDevice(c, name, target, keyDesc != ""); err != nil {
 +		return "", err
  	}
  
@@ -4030,7 +3376,7 @@ index eaf80d8edeaf5b77d469ec98ceb7a704dbd4a9c6..61a0aec72f3e82c9e6c33c3345fb2d89
  	devPath := "/dev/mapper/" + name
  
  	for i := 0; i < 50; i++ {
-@@ -459,6 +477,46 @@ func Open(params *Params, name, dataDevice, hashDevice string, rootHash []byte,
+@@ -459,6 +469,33 @@ func Open(params *Params, name, dataDevice, hashDevice string, rootHash []byte,
  	return devPath, nil
  }
  
@@ -4041,31 +3387,18 @@ index eaf80d8edeaf5b77d469ec98ceb7a704dbd4a9c6..61a0aec72f3e82c9e6c33c3345fb2d89
 +	RemoveDevice(string) error
 +}
 +
-+// ErrDeviceCreateBusy marks EBUSY from device creation, not activation.
-+var ErrDeviceCreateBusy = errors.New("dm-verity device create busy")
-+
-+// ErrSignatureRejected indicates a signed table load failed with a key error and the failed mapper was removed.
-+var ErrSignatureRejected = errors.New("dm-verity root hash signature rejected")
-+
-+func activateDevice(c deviceActivator, name string, target dm.Target, signed bool) (retErr error) {
++func activateDevice(c deviceActivator, name string, target dm.Target) (retErr error) {
 +	if _, err := c.CreateDevice(name); err != nil {
-+		if errors.Is(err, unix.EBUSY) {
-+			return fmt.Errorf("%w: %w", ErrDeviceCreateBusy, err)
-+		}
 +		return err
 +	}
-+	var signatureRejected bool
 +	defer func() {
 +		if retErr != nil {
 +			if err := c.RemoveDevice(name); err != nil {
 +				retErr = errors.Join(retErr, fmt.Errorf("remove failed activation %q: %w", name, err))
-+			} else if signatureRejected {
-+				retErr = fmt.Errorf("%w: %w", ErrSignatureRejected, retErr)
 +			}
 +		}
 +	}()
 +	if err := c.LoadTable(name, []dm.Target{target}); err != nil {
-+		signatureRejected = signed && (errors.Is(err, unix.ENOKEY) || errors.Is(err, unix.EKEYREJECTED))
 +		return fmt.Errorf("load table: %w", err)
 +	}
 +	if err := c.SuspendDevice(name, false); err != nil {
@@ -4077,3 +3410,51 @@ index eaf80d8edeaf5b77d469ec98ceb7a704dbd4a9c6..61a0aec72f3e82c9e6c33c3345fb2d89
  func Close(name string) error {
  	c, err := dm.Open()
  	if err != nil {
+diff --git a/plugins/snapshots/erofs/erofs_linux_test.go b/plugins/snapshots/erofs/erofs_linux_test.go
+--- a/plugins/snapshots/erofs/erofs_linux_test.go
++++ b/plugins/snapshots/erofs/erofs_linux_test.go
+@@ -417,7 +417,7 @@ func TestCreateErofsMount(t *testing.T) {
+ 	}
+ 
+ 	t.Run("creates regular erofs mount", func(t *testing.T) {
+-		m, err := s.createErofsMount(layerBlob)
++		m, err := s.createErofsMount(layerBlob, nil)
+ 		require.NoError(t, err)
+ 
+ 		assert.Equal(t, "erofs", m.Type)
+@@ -430,7 +430,7 @@ func TestCreateErofsMount(t *testing.T) {
+ 		s.dmverityMode = "on"
+ 		createDmverityMetadata(t, layerBlob)
+ 
+-		m, err := s.createErofsMount(layerBlob)
++		m, err := s.createErofsMount(layerBlob, nil)
+ 		require.NoError(t, err)
+ 		// Mount type is always "erofs" - dm-verity detection happens in mount handler
+ 		assert.Equal(t, "erofs", m.Type)
+@@ -449,7 +449,7 @@ func TestCreateErofsMount(t *testing.T) {
+ 
+ 		s.dmverityMode = "off"
+ 
+-		m, err := s.createErofsMount(layerBlob)
++		m, err := s.createErofsMount(layerBlob, nil)
+ 		require.NoError(t, err)
+ 
+ 		assert.Equal(t, "erofs", m.Type)
+@@ -824,7 +824,7 @@ func TestMountsWithMergedFsMeta(t *testing.T) {
+ 	snap := storage.Snapshot{Kind: snapshots.KindView, ParentIDs: parents}
+ 	info := snapshots.Info{}
+ 
+-	mounts, err := s.mounts(snap, info)
++	mounts, err := s.mounts(snap, info, make([]snapshots.Info, len(parents)))
+ 	require.NoError(t, err)
+ 
+ 	// Expect: [erofs(p0), erofs(p1), erofs(fsmeta p2, device=p3,p2), overlay]
+@@ -869,7 +869,7 @@ func TestMountsWithMergedFsMetaOnTopParent(t *testing.T) {
+ 	snap := storage.Snapshot{Kind: snapshots.KindView, ParentIDs: parents}
+ 	info := snapshots.Info{}
+ 
+-	mounts, err := s.mounts(snap, info)
++	mounts, err := s.mounts(snap, info, make([]snapshots.Info, len(parents)))
+ 	require.NoError(t, err)
+ 
+ 	require.Len(t, mounts, 2)
