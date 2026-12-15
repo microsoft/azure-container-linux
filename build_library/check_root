@@ -123,6 +123,7 @@ IGNORE_SYMLINK = (
     b"/usr/share/baselayout/motd",
     b"/etc/issue",
     b"/etc/motd",
+    b"/etc/resolv.conf",  # target is created by systemd-resolved at boot
 
     # Other
     b"/etc/lsb-release",  # set later in the build process
