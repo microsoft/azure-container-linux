@@ -18,6 +18,9 @@ if [[ "${1:-}" == "--help" ]]; then
     exit 0
 fi
 printf '%s\n' "$@" > "${DNF5_ARGS_FILE}"
+if [[ -n "${DNF5_STDERR:-}" ]]; then
+    printf '%s\n' "${DNF5_STDERR}" >&2
+fi
 if [[ -n "${EXPECTED_SNAPSHOT_TIME:-}" ]] &&
     printf '%s\n' "$@" | grep -Fxq -- "--snapshot-time=${EXPECTED_SNAPSHOT_TIME}" &&
     ! printf '%s\n' "$@" | grep -Eq -- '^--snapshot-exclude-repos=.*fasttrack-check'; then
@@ -25,6 +28,7 @@ if [[ -n "${EXPECTED_SNAPSHOT_TIME:-}" ]] &&
 else
     printf '%s' "${DNF5_OUTPUT:-}"
 fi
+exit "${DNF5_STATUS:-0}"
 EOF
 chmod +x "${work_dir}/bin/dnf5"
 
@@ -80,6 +84,7 @@ grep -Fxq -- '--repofrompath=pmc-base,https://packages.microsoft.com/azurelinux/
 
 DNF5_ARGS_FILE="${work_dir}/dnf5-amd64-args" \
 DNF5_OUTPUT="${amd64_output}" \
+DNF5_STDERR="containerd2|not-an-evr" \
 DNF5_BIN="${work_dir}/bin/dnf5" \
 BOARD=amd64-usr \
 bash "${CHECKER}" "${work_dir}/root" > "${work_dir}/equal.log" 2>&1
@@ -159,6 +164,8 @@ if DNF5_ARGS_FILE="${work_dir}/dnf5-stale-args" \
 fi
 grep -Fq "${tracked_name}: STALE" "${work_dir}/stale.log" ||
     fail "A newer upstream package did not report STALE"
+grep -Fq 'Build blocked - rebase stale packages first.' "${work_dir}/stale.log" ||
+    fail "Confirmed staleness did not report rebase guidance"
 
 older_output="$(replace_first_package "${tracked_name}|0:0-1.azl3" "${amd64_output}")"
 DNF5_ARGS_FILE="${work_dir}/dnf5-older-args" \
@@ -215,6 +222,27 @@ grep -Fxq -- '--repofrompath=fasttrack-check,https://example.invalid/fasttrack' 
 grep -Fxq -- '--repo=fasttrack-check' "${work_dir}/dnf5-fasttrack-snapshot-args" ||
     fail "FastTrack staleness query did not enable the preview repo"
 
+for source in pmc fasttrack; do
+    case "${source}" in
+        pmc) repo_file='' ; expected_repos='PMC' ;;
+        fasttrack) repo_file="${fasttrack_repo_file}" ; expected_repos='FastTrack and PMC' ;;
+    esac
+    log="${work_dir}/${source}-query-error.log"
+    if DNF5_ARGS_FILE="${work_dir}/dnf5-query-error-args" DNF5_OUTPUT="${amd64_output}" \
+        DNF5_STDERR='DNF5: failed to load repo metadata' DNF5_STATUS=2 \
+        DNF5_BIN="${work_dir}/bin/dnf5" FASTTRACK_REPO_FILE="${repo_file}" BOARD=amd64-usr \
+        bash "${CHECKER}" "${work_dir}/root" > "${log}" 2>&1; then
+        fail "${source} query failure must block the build even with complete stdout"
+    fi
+    grep -Fxq 'DNF5: failed to load repo metadata' "${log}" ||
+        fail "${source} query failure did not surface DNF5 stderr"
+    grep -Fq "Failed to query ${expected_repos} repositories (exit code 2)" "${log}" ||
+        fail "${source} query failure did not report the command exit code"
+    if grep -Fq 'rebase' "${log}"; then
+        fail "${source} query failure incorrectly reported rebase guidance"
+    fi
+done
+
 if DNF5_ARGS_FILE="${work_dir}/dnf5-missing-fasttrack-args" \
     DNF5_OUTPUT="${amd64_output}" DNF5_BIN="${work_dir}/bin/dnf5" \
     FASTTRACK_REPO_FILE="${work_dir}/missing-fasttrack.repo" BOARD=amd64-usr \
@@ -263,8 +291,19 @@ start_image_rpm "${work_dir}/root"
     fail "start_image_rpm did not pass BOARD to the staleness checker"
 [[ "$(cat "${work_dir}/checker-snapshot-time")" == '1793059200' ]] ||
     fail "start_image_rpm did not pass PACKAGE_SNAPSHOT_TIME to the staleness checker"
-rm -f "${work_dir}/library/rpm/check_pmc_staleness.sh"
+
+printf 'exit 1\n' >> "${work_dir}/library/rpm/check_pmc_staleness.sh"
 error() { echo "$*" >&2; }
+if start_image_rpm "${work_dir}/root" > "${work_dir}/failed-checker.log" 2>&1; then
+    fail "start_image_rpm must fail if the PMC staleness checker fails"
+fi
+grep -Fq 'PMC staleness check failed. See the checker output above.' "${work_dir}/failed-checker.log" ||
+    fail "Image build did not report the checker failure"
+if grep -Fq 'rebase' "${work_dir}/failed-checker.log"; then
+    fail "Image build incorrectly suggested rebasing after a checker failure"
+fi
+
+rm -f "${work_dir}/library/rpm/check_pmc_staleness.sh"
 if start_image_rpm "${work_dir}/root" > "${work_dir}/missing-checker.log" 2>&1; then
     fail "start_image_rpm must fail when the mandatory PMC staleness checker is missing"
 fi

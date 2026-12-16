@@ -95,9 +95,8 @@ start_image_rpm() {
     # Remove the bootstrap repo now that the package-provided repos are in place.
     rpm_use_official_repos "${root_fs_dir}"
 
-    # Check ACL SPECs for PMC staleness - fails the build if any package is stale.
-    # The check compares pmc_base_version/pmc_base_release metadata in each
-    # ACL SPEC against the current PMC repo to detect packages that need rebase.
+    # Block the build if the check cannot complete or any package is stale.
+    # The checker reports query failures separately from packages that need a rebase.
     # Packages in the exception list are allowed to be stale (e.g. waiting for
     # ACL changes to land upstream).
     local staleness_exceptions="selinux-policy"
@@ -108,7 +107,7 @@ start_image_rpm() {
     fi
     if ! BOARD="${BOARD:-}" PACKAGE_SNAPSHOT_TIME="${PACKAGE_SNAPSHOT_TIME:-}" \
         bash "${staleness_check}" "${root_fs_dir}" "${staleness_exceptions}"; then
-        error "PMC staleness check failed - rebase stale ACL SPECs before building."
+        error "PMC staleness check failed. See the checker output above."
         return 1
     fi
 

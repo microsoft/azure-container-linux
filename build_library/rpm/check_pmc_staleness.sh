@@ -177,7 +177,10 @@ if [[ -n "${FASTTRACK_REPO_FILE:-}" ]]; then
         "${snapshot_args[@]}" \
         --available --latest-limit=1 \
         --queryformat="%{name}|%{epoch}:%{version}-%{release}\n" \
-        ${pkg_list} 2>/dev/null)" || { error "Failed to query FastTrack and PMC repositories"; exit 1; }
+        ${pkg_list})" || {
+        error "Failed to query FastTrack and PMC repositories (exit code $?)"
+        exit 1
+    }
 else
     # Prod/dev build: check against PMC directly
     info "Checking against PMC (no fasttrack repo configured)"
@@ -195,7 +198,10 @@ else
         "${snapshot_args[@]}" \
         --available --latest-limit=1 \
         --queryformat="%{name}|%{epoch}:%{version}-%{release}\n" \
-        ${pkg_list} 2>/dev/null)" || { error "Failed to query PMC repositories"; exit 1; }
+        ${pkg_list})" || {
+        error "Failed to query PMC repositories (exit code $?)"
+        exit 1
+    }
 fi
 
 # Parse results into UPSTREAM associative array
