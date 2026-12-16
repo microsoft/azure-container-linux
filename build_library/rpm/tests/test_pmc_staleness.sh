@@ -32,6 +32,17 @@ exit "${DNF5_STATUS:-0}"
 EOF
 chmod +x "${work_dir}/bin/dnf5"
 
+cat > "${work_dir}/bin/curl" <<'EOF'
+#!/bin/bash
+printf '%s\n' '*  CAfile: /test/ca-bundle.pem' \
+    '* SSL certificate problem: unable to get local issuer certificate' \
+    '> Proxy-Authorization: must-not-be-logged' >&2
+printf 'HTTP 000; TLS verification 20\n'
+exit 60
+EOF
+chmod +x "${work_dir}/bin/curl"
+export PATH="${work_dir}/bin:${PATH}"
+
 declare -a amd64_packages=() arm64_packages=()
 tracked_package=""
 tracked_name=""
@@ -94,6 +105,13 @@ grep -Fxq -- '--repofrompath=pmc-base,https://packages.microsoft.com/azurelinux/
     "${work_dir}/dnf5-amd64-args" || fail "AMD64 staleness query used the wrong PMC repository"
 grep -Fxq -- '--queryformat=%{name}|%{epoch}:%{version}-%{release}\n' \
     "${work_dir}/dnf5-amd64-args" || fail "Staleness query did not request structured full EVR output"
+grep -Fq 'PMC TLS probe: curl exit code 60' "${work_dir}/equal.log" ||
+    fail "TLS probe failure did not report curl status"
+grep -Fq 'CAfile: /test/ca-bundle.pem' "${work_dir}/equal.log" ||
+    fail "TLS probe did not report the effective curl CA bundle"
+if grep -Fq 'must-not-be-logged' "${work_dir}/equal.log"; then
+    fail "TLS probe exposed an unfiltered request header"
+fi
 
 grep -Fxq 'containerd2|0:2.3.8-1.azl3' <<< "${amd64_output}" ||
     fail "containerd2 was not tracked under its macro-expanded RPM name"

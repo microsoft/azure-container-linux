@@ -149,6 +149,33 @@ pkg_list="${!BASE_VER[*]}"
 PMC_BASE="https://packages.microsoft.com/azurelinux/3.0/prod/base/${ARCH}"
 PMC_EXTENDED="https://packages.microsoft.com/azurelinux/3.0/prod/extended/${ARCH}"
 
+# Diagnostic branch only. Do not log unfiltered curl output or proxy credentials.
+probe_pmc_tls() {
+    local repo_url setting
+    local -a probe_status
+    if ! command -v curl >/dev/null; then
+        warn "PMC TLS probe skipped: curl not found"
+        return 0
+    fi
+    info "PMC TLS probe: uid=$(id -u), UTC=$(date -u +%FT%TZ)"
+    for setting in HTTPS_PROXY https_proxy ALL_PROXY all_proxy NO_PROXY no_proxy \
+        SSL_CERT_FILE SSL_CERT_DIR CURL_CA_BUNDLE; do
+        if printenv "${setting}" >/dev/null; then
+            info "PMC TLS probe: ${setting} is set"
+        fi
+    done
+    for repo_url in "${PMC_BASE}" "${PMC_EXTENDED}"; do
+        info "PMC TLS probe: ${repo_url}/repodata/repomd.xml"
+        probe_status=(0)
+        curl -q --verbose --fail --silent --show-error --max-time 10 --output /dev/null \
+            --write-out 'HTTP %{http_code}; TLS verification %{ssl_verify_result}\n' \
+            "${repo_url}/repodata/repomd.xml" 2>&1 |
+            grep -E '^HTTP [0-9]{3}; TLS verification [0-9]+$|^\* +((CAfile|CApath|issuer|subject|start date|expire date):|SSL certificate problem:)' >&2 ||
+            probe_status=("${PIPESTATUS[@]}")
+        info "PMC TLS probe: curl exit code ${probe_status[0]}"
+    done
+}
+
 if [[ -n "${FASTTRACK_REPO_FILE:-}" ]]; then
     if [[ ! -f "${FASTTRACK_REPO_FILE}" ]]; then
         error "FASTTRACK_REPO_FILE set but file not found: ${FASTTRACK_REPO_FILE}"
@@ -186,6 +213,7 @@ else
     info "Checking against PMC (no fasttrack repo configured)"
     info "  base: ${PMC_BASE}"
     info "  extended: ${PMC_EXTENDED}"
+    probe_pmc_tls
     info "Querying for ${#BASE_VER[@]} packages..."
 
     dnf_output="$(timeout 120 "${DNF5_BIN}" repoquery \
