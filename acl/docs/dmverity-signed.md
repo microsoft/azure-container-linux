@@ -1,215 +1,127 @@
-# Signed dm-verity EROFS
+# Signed dm-verity for native EROFS layers
 
-Unsigned dm-verity uses a hash tree to verify layer data as it is read, but does
-not authenticate the tree's root hash. Signed dm-verity adds a publisher
-signature over that root hash. The kernel verifies the signature against its
-trusted keys when activating the device. That extends verification beyond
-pull time: the kernel can detect changes to a layer stored on disk when it
-is used, without pulling the image again.
+**Overview:** Today, Azure Container Linux (ACL) pulls a separate OCI referrer
+for each signed tar image. This document proposes shipping native EROFS layers that carry
+their own dm-verity tree and root-hash signature instead.
 
-The proposal adds publisher-signed dm-verity to existing native OCI EROFS
-layers. The publisher builds a standalone EROFS filesystem before distribution.
-Although it can start from tar, the native blob contains no tar payload.
+ACL would support both paths during migration. Once workloads use the signed
+native images, ACL can retire its referrer patches and switch to the Azure
+Linux (AL) `containerd2` RPM.
 
-For mixed indexes, the proposed default is to reuse the
-[existing `erofs` OS feature](https://github.com/containerd/containerd/blob/v2.4.2/core/images/converter/erofs/erofs.go#L218-L274).
-A Kubernetes RuntimeClass can select a handler configured for
-`linux(+erofs)/amd64` and the `erofs` snapshotter. The publisher can add a
-signed native image without changing the original tar child. The updated index
-gets a new digest, but nodes can still pull from the same tag:
+## Comparison of embedded signatures and referrers
 
-```text
-Before: ordinary OCI index
-  image:tag --> original index --> tar image (linux/amd64)
-
-After: mixed OCI index
-  image:tag --> new index
-                |--> same tar image (linux/amd64)
-                |    selected by ordinary runtimes
-                `--> signed EROFS image (linux/amd64, platform.os.features = ["erofs"])
-                     preferred by containerd if the `erofs` feature is requested
-```
-
-The feature selects a native EROFS child. If there is no matching EROFS child,
-the matcher can select tar. If the same index contains signed and unsigned
-EROFS children for the same platform with identical platform metadata, the
-runtime image selector cannot prefer the signed one. An explicit image
-reference or child digest can select it.
-
-Signed and unsigned native layers use the same
-`application/vnd.erofs.layer.v1` media type.
-The layer contains a standalone EROFS image padded to 4 KiB, a dm-verity
-superblock and hash tree, a detached DER PKCS#7 root-hash signature, and a
-versioned footer. The footer ends with a magic value and a version field.
-Before mounting, containerd checks that dm-verity covers the whole padded
-filesystem and reads its EROFS superblock through the verified mapper.
-
-## Proposed layer byte layout
-
-```text
-0                 D                 H           S            F                  EOF
-| EROFS + padding | verity superblk | hash tree | PKCS#7 DER | versioned footer |
-
-Versioned footer: [version-specific fields][magic][version] EOF
-```
-
-Offsets are relative to the start of the blob:
-
-- The EROFS filesystem starts at byte `0`. Its own superblock is at byte
-  `1024`, separate from the dm-verity superblock at `D`.
-- `D` (`HashOffset`): start of the dm-verity superblock, immediately after the
-  padded EROFS data.
-- `H`: start of the hash tree, one dm-verity hash block after `D`.
-- `S` (`SignatureOffset`): start of the detached PKCS#7 signature, which
-  ends immediately before `F`.
-- `F`: start of the footer (`EOF - 68` for version 1).
-- `EOF`: end of the blob.
-
-The last 12 bytes of the footer have the same layout in every version.
-The reader checks the magic and reads the version first. Each supported
-version defines the total footer size, so there is no separate length field.
-
-| Offset from EOF | Size | Field |
+| Architecture | Today: tar with OCI referrers | Proposed: native EROFS |
 | --- | --- | --- |
-| `-12` | 8 bytes | `EROFSVER` magic (the same in every version) |
-| `-4` | 4 bytes | Footer version |
+| Distribution | Tar image plus a separate OCI referrer artifact | OCI image with native EROFS layers |
+| Signature location | In the referrer with the layer metadata and Merkle tree | In each signed EROFS blob, immediately after the Merkle tree |
+| Discovery | Find the platform manifest's referrer and match its payloads to tar layer digests | OCI layer descriptor annotations locate the signature |
+| Upstream alignment | There is no work currently done to support referrer discovery | Dependencies for OS features and native EROFS layers with dm-verity is already supported or in development |
 
-| Bytes from `F` in version 1 | Field |
-| --- | --- |
-| `[0, 8)` | `HashOffset` |
-| `[8, 16)` | `SignatureOffset` |
-| `[16, 24)` | Signature length |
-| `[24, 56)` | SHA-256 root hash (32 raw bytes) |
+- **Why switch:** Today ACL tracks a second artifact through transfer, unpack,
+  the differ, the snapshotter, garbage collection and mount. Embedded signatures
+  travel with the layer, removing the need to implement logic to pass keep track of referrer payloads.
+- **Trade-off:** Replacing a referrer leaves the image digest intact. Re-signing
+  a native layer changes its digest, DiffID, dependent ChainIDs and manifest
+  digest, even when the root hash stays the same. This means a new container image must be created and pulled onto the node.
 
-Version 1 has a 68-byte footer: 56 bytes of version-specific fields plus
-12 bytes for magic and version. The signature covers the 64 lowercase
-ASCII hex characters of the root hash. A future version can use a larger
-hash and a larger footer without moving the magic or version relative to
-EOF. If the magic matches but the version is unsupported or the footer is
-invalid, reject the layer rather than treating it as unsigned EROFS.
+**Native EROFS layer spec**
 
-## Local configuration
+```text
+0                 hash_offset                   sig_offset             end
++-----------------+-----------------------------+----------------------+
+| EROFS + padding | dm-verity superblock + tree | DER PKCS#7 signature |
++-----------------+-----------------------------+----------------------+
+|<-- protected -->|                             |<----- sig_size ----->|
+
+OCI layer descriptor annotations
+      org.erofs.dmverity.hash_offset  Start of the dm-verity superblock
+      org.erofs.dmverity.root_digest  Root digest of the Merkle tree
+      org.erofs.dmverity.block_size   Block size in bytes (default: 4096)
+[new] org.erofs.dmverity.sig_offset   Start of the signature, immediately after the tree
+[new] org.erofs.dmverity.sig_size     Signature length in bytes
+```
+
+## Proposed `containerd2` patches
+
+| Proposed patch | Source and scope | What the patch does |
+| --- | --- | --- |
+| `cri-runtime-platform-pull.patch` | **Full port** of containerd PR 14314 (merged) | For container image pulls, use the handler's preferred platform (e.g., `linux(+erofs)/amd64` for the `erofs` OS feature) and save it on the CRI image record. |
+| `cri-runtime-platform-start.patch` | **Partial port** of containerd PR 14605 (draft). | Reuse the saved platform and image config so workloads start with the `linux(+erofs)/amd64` variant selected at pull instead of the default overlayfs variant. This requires no changes to how CRI stores or manages images per handler. |
+| `erofs-native-layer.patch` | **Partial port** of containerd PR 14075 (draft) | Unpack `application/vnd.erofs` layers as `overlay-lower`. A raw, single-device layer is enough to test the publisher's tree and signature, so defer transport compression, chunk indexes, external devices and `overlay-data` composition. |
+| `erofs-publisher-dmverity.patch` | **Upstream dependency**, PR TBD. ACL provides a temporary implementation. | Mount with the dm-verity payload defined in the annotations. |
+| `erofs-native-dmverity-signatures.patch` | **New**: ACL to implement and submit to containerd. This is a follow up to PR 14075 | Enforce kernel validation of the signature defined in the annotations. |
+| `erofs-native-ipe-audit-fallback.patch` | **New: ACL only**, not for upstream containerd | With IPE in audit mode, retry a kernel signature rejection as unsigned dm-verity using the same layer. |
+
+### Proposed configuration option
+
+With dm-verity enabled, setting `verify_dmverity_signatures` to `true`
+requires the kernel to verify a layer's root-hash signature if its descriptor
+declares one. Unsigned layers keep their existing policy.
 
 ```toml
-[plugins."io.containerd.differ.v1.erofs"]
-  signed_dmverity_erofs = true  # default: false (new signed-layer ingestion)
-  enable_dmverity = false      # local unsigned formatting is independent
-
 [plugins."io.containerd.snapshotter.v1.erofs"]
   dmverity_mode = "auto"
+  verify_dmverity_signatures = true  # default off.
 ```
 
-Use the [standard EROFS setup](https://github.com/containerd/containerd/blob/main/docs/snapshotters/erofs.md#configuration)
-with the EROFS mount handler and mount manager enabled. For an index published
-with the proposed `erofs` feature, use the existing CRI runtime-platform
-setting in the active containerd config.
+## Migration of `containerd2` from ACL to Azure Linux
 
-```toml
-[plugins."io.containerd.cri.v1.images".runtime_platforms.runc]
-  platform = "linux(+erofs)/amd64"
-  snapshotter = "erofs"
-```
+ACL's dm-verity referrer path has no upstream support. Even disabled, it
+would leave the entire AL fleet carrying code needed only for retired ACL
+referrer behavior.
 
-Use the configured handler name and node architecture. This preference requires
-CRI runtime-platform selection support.
+1. **Build the embedded path in ACL.** Port the CRI and native EROFS changes
+   and implement the remaining patches listed above in the ACL package.
+2. **Support both paths in `containerd2` while container images migrate.**
+   Keep the current referrer patches in ACL
+   while publishing signed native EROFS variants of each image. This avoids
+   IPE denials for current ACL workloads during the transition.
+3. **Retire referrers in ACL.** Remove the referrer patches when every image
+   has a signed native EROFS variant.
+4. **Add the native layer patches to AL.** Merge the embedded patches into
+   AL's `containerd2`.
+5. **Remove the separate ACL build.** Once the patched `containerd2` RPM is
+   available in PMC, pull it into the ACL image and remove the spec from
+   `azure-container-linux`.
 
-| Setting | Plugin | What it controls |
+## Next Steps
+
+1. **Submit the layer spec PR upstream.** Propose the embedded root-hash signature
+   and its OCI layer annotations in `erofs-image-spec`.
+2. **Implement signature verification upstream.** Follow with a containerd PR
+   that uses those annotations to verify the signature before mounting a layer.
+
+**In parallel with upstream review:**
+
+- **ACL:** Update the `containerd2` patches and EROFS profile as the spec and
+  containerd changes evolve.
+- **Prism:** Build native EROFS layers, sign each dm-verity root and embed the
+  signature in the layer.
+- **Dalec:** Update the shared image publishing workflow to call Prism and
+  publish signed native variants alongside the existing tar images.
+
+## Validation
+
+**Planned test suites:** Use containerd's upstream Linux CI as the baseline.
+
+| Test suite | What it validates |
+| --- | --- |
+| Unit Tests | Core containerd package behavior in isolation. |
+| Privileged Runtime and Storage Tests | Linux mounts, snapshotters, and resource controls such as cgroups. |
+| Client Integration - Race Detection | Container and image operations against a running daemon with Go's race detector enabled. |
+| Client Integration - Reduced Parallelism | Rerun the client suite with one parallel test at a time to identify concurrency-sensitive failures. |
+| CRI Integration | Sandbox and container lifecycles, logging, and daemon recovery through the Kubernetes runtime interface. |
+| CRI Conformance | `critest` checks whether containerd meets the Kubernetes Container Runtime Interface (CRI) contract. |
+| Checkpoint and Restore | A running container can be checkpointed and resumed from an archive or OCI image. |
+| Checkpoint and Restore Disabled | The runtime rejects checkpoint and restore requests when the feature is disabled. |
+
+**AL and ACL packages:** Run the applicable runtime tests on these images.
+Compare each ACL build with the stock AL RPM on the same image and IPE mode.
+
+| Node image | IPE mode | `containerd2` builds |
 | --- | --- | --- |
-| `enable_dmverity` | EROFS differ | Generates and appends a local verity tree on applicable unpack paths. Not needed for a prebuilt signed layer. |
-| `signed_dmverity_erofs` | EROFS differ | Allows unpacking a native layer with embedded signed verity metadata. Independent of `enable_dmverity`. |
-| `dmverity_mode` | EROFS snapshotter | Controls the mount policy. `on` requires verity, not a signature for its layers. |
+| Production AL 3.0 | N/A | Stock AL RPM (baseline) |
+| Production ACL | Off and audit | Shipped ACL RPM vs. stock AL RPM |
+| Custom ACL | Off and audit | Patched candidate RPM vs. stock AL RPM |
 
-| Layer at mount time | `dmverity_mode = "off"` | `dmverity_mode = "auto"` (default) | `dmverity_mode = "on"` |
-| --- | --- | --- | --- |
-| Ordinary EROFS without `.dmverity` metadata | Mount without verity | Mount without verity | Reject |
-| Ordinary EROFS with valid `.dmverity` metadata | Mount without verity | Mount with verity (no signature) | Mount with verity (no signature) |
-| Native EROFS with signature embedded | Reject | Require signature verification | Require signature verification |
 
-## Unpack and mount verification
-
-For tar-derived layers with local dm-verity enabled, the EROFS differ converts
-the tar layer and appends a verity tree at unpack. For signed native layers,
-the publisher supplies the EROFS filesystem, verity tree, and root-hash
-signature, so the differ validates and preserves the blob instead of rebuilding
-it. Both paths verify blocks on read, but only the signed path requires the
-kernel to verify the publisher's signature before mounting.
-
-```mermaid
-flowchart TD
-    I["Mixed OCI index"]
-    I -->|"Tar child selected"| RP["Existing path: tar image"]
-    I -->|"erofs child selected in this example"| SP["Proposed path: native EROFS image with embedded dm-verity root-hash signatures"]
-    RP --> RF["Pull: Transfer or local pull fetches layers"]
-    SP --> SF["Pull: Transfer or local pull fetches layers"]
-    RF --> RU["Unpack: EROFS differ applies layer"]
-    SF --> SU["Unpack: EROFS differ applies layer"]
-    RU -->|"Write layer.erofs: convert tar and generate the verity tree"| RS["Commit EROFS snapshot"]
-    SU -->|"Recognize signed layout and preserve the validated blob"| SS["Commit EROFS snapshot"]
-    SS -.- M[".signed: empty marker file recording that the layer was unpacked as signed"]
-    RS --> RO["Snapshotter: request a dm-verity mount with the .dmverity file"]
-    SS --> SO["Snapshotter: inspect the cached layer and request a signed dm-verity mount"]
-    RO --> RM["Mount manager: EROFS handler activates a dm-verity mapper"]
-    SO --> SM["Mount manager: EROFS handler activates a signature-required dm-verity mapper"]
-    RM --> W["Read-only EROFS lower layer with kernel block verification on read"]
-    SM -->|"Kernel verifies the root-hash signature at activation"| W
-    W --> C["Container root filesystem: use EROFS mounts as OverlayFS lowerdirs"]
-```
-
-| Difference | Existing local dm-verity (tar-derived EROFS) | Publisher-signed dm-verity (native EROFS) |
-| --- | --- | --- |
-| Who creates the verity tree? | The EROFS differ at unpack | The publisher before distribution |
-| Where are the verity superblock and tree? | Appended to `layer.erofs` by the differ | Appended to the native layer by the publisher and preserved by the differ |
-| Where are the root hash and superblock offset? | The JSON file `layer.erofs.dmverity` | Embedded in `layer.erofs` |
-| What does the kernel verify? | Data blocks on read against the locally generated root hash | The root-hash signature at activation, then data blocks on read |
-| Can a new activation reuse a mapper? | Can reuse the mapper for the same snapshot | Creates a private mapper so the kernel checks each signature |
-
-## Kernel requirements
-
-Signed mounts require Linux EROFS, loop and device-mapper support (including
-`CONFIG_DM_VERITY_VERIFY_ROOTHASH_SIG`), device nodes, a usable thread keyring,
-and a signer trusted by the kernel's dm-verity verification keyring.
-
-## Cached snapshots
-
-- **Reopening a layer:** The snapshotter sees the cached file, not its original
-  OCI layer media type. For example, an incomplete cache restore could leave
-  the EROFS filesystem intact but `layer.erofs` missing its signed footer.
-  Without `layer.erofs.signed`, the snapshotter can mistake that file for
-  ordinary EROFS. With the marker still present, it rejects the layer instead.
-  The empty marker records that the layer was unpacked as signed. It does not
-  prove that the signature was verified. An intact signed layer can still be
-  recognized without a marker by checking its footer. The reader also
-  validates the dm-verity superblock before using the layer.
-- **Reading signed layers:** Each signed layer mounts separately. The userspace
-  EROFS fsview and merged fsmeta paths do not read signed layers as raw devices.
-  Reading a layer directly would skip the signature check at mapper activation
-  and the dm-verity block checks on read.
-
-Signed-layer verification is not an image admission policy. Unsigned OCI
-images remain supported, and ordinary EROFS and overlayfs paths are unchanged.
-An EROFS runtime without signed-envelope support may treat a signed native
-layer as ordinary EROFS; the shared media type does not require verification.
-
-## Mapper lifetime and crash recovery
-
-Containers that share a committed read-only snapshot (the same layer and
-parent chain) reuse the same `layer.erofs` file on disk. With the signed
-prototype, each container task still gets its own lower mount and dm-verity
-mapper for that layer.
-
-- Ordinary EROFS dm-verity mounts can share a mapper named by snapshot ID.
-  The signed prototype creates a private mapper on each activation so the
-  kernel checks the signature rather than reusing a mapper with the same
-  root hash. When a signature is required, containerd must not reuse a
-  mapper created without signature verification.
-- If containerd crashes after creating a mapper but before mounting it, the
-  device can remain allocated with no mount for cleanup to find. Orphaned
-  mappers can accumulate, consuming kernel resources and potentially
-  preventing new mounts. To recover, containerd records the mapper UUID in
-  `.signed-verity-uuid` in the mount target directory before creating the
-  mapper. Cleanup can then remove the orphan without touching another
-  mapper for the same snapshot. Ordinary dm-verity keeps its existing
-  name-based cleanup.
-- The mount manager deletes the record with the activation directory after
-  successful teardown. If unmounting or mapper removal fails, it keeps the
-  record so garbage collection can retry.
