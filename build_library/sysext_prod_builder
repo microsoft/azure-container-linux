@@ -84,6 +84,7 @@ create_prod_sysext() {
       "IMAGE_VERSION=${IMAGE_VERSION:-}" \
       "IMAGE_VERSION_ID=${IMAGE_VERSION_ID:-}" \
       "IMAGE_BUILD_ID=${IMAGE_BUILD_ID:-}" \
+      "PACKAGE_OPERATION=${PACKAGE_OPERATION:-report-and-remove}" \
       "${SCRIPTS_DIR}/build_sysext" \
             --board="${BOARD}" \
             --image_builddir="${workdir}/sysext-build" \
@@ -98,6 +99,9 @@ create_prod_sysext() {
                               "${workdir}/sysext-build/${name}"_*.txt \
                               "${workdir}/sysext-build/${name}_sbom.json" \
                               "${output_dir}"
+  if [[ -d "${workdir}/sysext-build/${name}_package-reports" ]]; then
+    sudo mv "${workdir}/sysext-build/${name}_package-reports" "${output_dir}/"
+  fi
 
   sudo mkdir -p "${install_root}${DISTRO_SHARE_DIR}/sysext"
   sudo install -m 0644 -D "${output_dir}/${name}.raw" "${install_root}${DISTRO_SHARE_DIR}/sysext/"

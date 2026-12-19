@@ -86,6 +86,7 @@ sysext_unmount_cleanup="$(sed -n '/^# Unmount in order to get rid of the overlay
 sysext_final_cleanup="$(sed -n '/^info "Removing non-\/usr directories from sysext image"$/,/^mkdir -p .*extension-release.d/p' \
     "${SCRIPT_ROOT}/build_sysext" | sed '$d')"
 (
+    validate_sysext_whiteouts_rpm() { :; }
     umount() {
         [[ -f "${BUILD_DIR}/${FLAGS_install_root_basename}/etc/yum.repos.d/fasttrack-preview.repo" ]] ||
             die "FastTrack cleanup must happen after unmounting"
@@ -93,6 +94,7 @@ sysext_final_cleanup="$(sed -n '/^info "Removing non-\/usr directories from syse
     PACKAGE_SOURCE_MODE=RPM
     FLAGS_install_root_basename=install-root
     for mangler in kola-testing nvidia-driver-cuda nvidia-driver-cuda-open; do
+        SYSEXTNAME="${mangler}"
         BUILD_DIR="${work_dir}/${mangler}"
         root="${BUILD_DIR}/${FLAGS_install_root_basename}"
         rpm_setup_fasttrack_repo "${root}"

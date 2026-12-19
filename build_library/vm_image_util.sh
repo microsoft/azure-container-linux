@@ -669,6 +669,7 @@ install_oem_sysext() {
             "IMAGE_VERSION=${IMAGE_VERSION:-}"
             "IMAGE_VERSION_ID=${IMAGE_VERSION_ID:-}"
             "IMAGE_BUILD_ID=${IMAGE_BUILD_ID:-}"
+            "PACKAGE_OPERATION=${PACKAGE_OPERATION:-report-and-remove}"
         )
         if [[ "${oem_sysext}" == "oem-azure" ]]; then
             build_sysext_env+=("RPM_PRESERVE_PYTHON=1")
@@ -697,6 +698,7 @@ install_oem_sysext() {
     # download.
     local upload_dir to_move
     upload_dir="$(_dst_dir)"
+    rm -rf -- "${upload_dir}/${oem_sysext}_package-reports"
     for to_move in "${built_sysext_dir}/${oem_sysext}"*; do
         # -f to overwrite stale artifacts from previous runs
         mv -f "${to_move}" "${upload_dir}/${to_move##*/}"
