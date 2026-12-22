@@ -482,6 +482,57 @@ Before=initrd-root-device.target
 EOF
 }
 
+# Install the dracut modules of dracut-network before dracut runs.
+#
+# Azure Linux 4 moved dracut's systemd-networkd and kernel-network-modules
+# modules from dracut into dracut-network.  Without them dracut drops
+# bootengine's flatcar-network and tmpfiles-early modules ("depends on module
+# 'systemd-networkd', which can't be installed"), the initrd has no network
+# and Ignition cannot reach the metadata service.
+#
+# dracut-network requires NetworkManager, which ACL does not use.  Only its
+# dracut modules are needed, so the package is downloaded on its own and
+# installed without dependency resolution, like the bootloader packages.
+# The image's /etc/yum.repos.d is still in place at this point.
+#
+# Arguments:
+#   $1 - root_fs_dir: path to the mounted root filesystem
+_dracut_install_network_modules() {
+    local root_fs_dir="$1"
+
+    if [[ "${AZL_RELEASEVER:-3.0}" == "3.0" ]]; then
+        return 0
+    fi
+
+    # The modules must come from the same build as the installed dracut, which
+    # is not always the newest one in the repository.
+    # Query through --root, like rpm_install_local_packages installs.
+    local dracut_evr
+    dracut_evr=$(sudo rpm --root="${root_fs_dir}" -q --qf '%{VERSION}-%{RELEASE}' dracut) ||
+        die "RPM mode: dracut is not installed in ${root_fs_dir}"
+
+    [[ -n "${BUILD_DIR:-}" ]] || die "RPM mode: BUILD_DIR is not set"
+    local download_dir="${BUILD_DIR}/dracut-network-rpms"
+    rm -rf -- "${download_dir}"
+    mkdir -p "${download_dir}"
+    rpm_download_packages "${download_dir}" "${root_fs_dir}" "dracut-network-${dracut_evr}"
+
+    local -a rpm_files=()
+    mapfile -t rpm_files < <(find "${download_dir}" -maxdepth 1 -type f \
+        -name "dracut-network-${dracut_evr}.*.rpm")
+    [[ ${#rpm_files[@]} -eq 1 ]] ||
+        die "RPM mode: Expected one dracut-network-${dracut_evr} RPM in ${download_dir}, found ${#rpm_files[@]}"
+
+    # rpm_install_init already imported the signing key into this root.
+    info "RPM mode: Installing dracut-network ${dracut_evr} without its NetworkManager dependency"
+    rpm_install_local_packages "${root_fs_dir}" "${rpm_files[0]}" ||
+        die "RPM mode: Failed to install dracut-network"
+    rm -rf -- "${download_dir}"
+
+    [[ -d "${root_fs_dir}/usr/lib/dracut/modules.d/01systemd-networkd" ]] ||
+        die "RPM mode: dracut-network did not provide the systemd-networkd dracut module"
+}
+
 # Generate initramfs using dracut inside the root filesystem chroot.
 # Orchestrates chroot preparation, bootengine module patching, asset installation,
 # and dracut execution to produce the initramfs.
@@ -501,6 +552,7 @@ generate_initramfs_dracut() {
 
     info "RPM mode: Generating initramfs with dracut"
 
+    _dracut_install_network_modules "${root_fs_dir}"
     _dracut_prepare_chroot "${root_fs_dir}"
     _dracut_patch_bootengine_modules "${root_fs_dir}"
     _dracut_install_initramfs_assets "${root_fs_dir}"
