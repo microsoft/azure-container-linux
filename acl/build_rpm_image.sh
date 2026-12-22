@@ -112,6 +112,9 @@
 #                           requires an SDK with DNF5 snapshot support
 #   FASTTRACK_REPO_FILE     Preview .repo file inside this checkout defining fasttrack-preview;
 #                           bypasses the PMC cutoff and verifies installed preview versions
+#   FASTTRACK_BASELINE_PACKAGES
+#                           Space-separated overlaps approved by the FastTrack gate;
+#                           installed versions must match the corresponding staged ACL RPM
 #   PACKAGE_OPERATION       Image package handling: report-and-remove (default), report-only,
 #                           or disabled (skip package reports and selected-package removal)
 #   USE_SERIAL_CONSOLE      Use serial console (true) or SSH (false) - default: false

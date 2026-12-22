@@ -7,7 +7,7 @@ source "${SCRIPT_ROOT}/build_library/rpm/rpm_install.sh"
 
 die() { echo "$*" >&2; exit 1; }
 error() { echo "$*" >&2; }
-info() { :; }
+info() { printf '%s\n' "$*" >> "${work_dir}/info.log"; }
 sudo() {
     if [[ "$1" == /usr/bin/dnf5 ]]; then
         printf '%s\n' "$@" > "${work_dir}/query-args"
@@ -19,11 +19,30 @@ sudo() {
 }
 /usr/bin/dnf5() { echo '--snapshot-time'; }
 rpm_query_manifest() { printf '%s\n' "${mock_installed}"; }
+rpm() {
+    local file="${@: -1}"
+    case "$(basename "${file}")" in
+        containerd2-2.3.8-5.azl3.aarch64.rpm)
+            printf 'containerd2\t0:2.3.8-5.azl3\taarch64\n'
+            ;;
+        runc-1.4.6-2.azl3.aarch64.rpm)
+            printf 'runc\t0:1.4.6-2.azl3\taarch64\n'
+            ;;
+        containerd2-2.3.8-4.azl3.aarch64.rpm)
+            printf 'containerd2\t0:2.3.8-4.azl3\taarch64\n'
+            ;;
+        *) return 1 ;;
+    esac
+}
 
 work_dir="$(mktemp -d)"
 trap 'rm -rf -- "${work_dir}"' EXIT
+touch "${work_dir}/info.log"
 PACKAGE_SNAPSHOT_TIME=1700000000
+RPM_STAGING_DIR="${work_dir}/rpm-staging"
+mkdir -p "${RPM_STAGING_DIR}"
 unset FASTTRACK_REPO_FILE
+unset FASTTRACK_BASELINE_PACKAGES
 snapshot_flags=()
 rpm_snapshot_args snapshot_flags
 [[ "${snapshot_flags[*]}" == '--snapshot-time=1700000000 --snapshot-exclude-repos=azurelinux-local-cache,azurelinux-pipeline-cache' ]] ||
@@ -69,8 +88,14 @@ cmp "${FASTTRACK_REPO_FILE}" "${work_dir}/root/etc/yum.repos.d/fasttrack-preview
 grep -Fq '"FASTTRACK_REPO_FILE=${FASTTRACK_REPO_FILE:-}"' \
     "${SCRIPT_ROOT}/build_library/sysext_prod_builder" ||
     die "Embedded sysext builds must preserve FASTTRACK_REPO_FILE through sudo"
+grep -Fq '"FASTTRACK_BASELINE_PACKAGES=${FASTTRACK_BASELINE_PACKAGES:-}"' \
+    "${SCRIPT_ROOT}/build_library/sysext_prod_builder" ||
+    die "Embedded sysext builds must preserve approved baselines through sudo"
 [[ "$(grep -Fc -- '-e FASTTRACK_REPO_FILE="${fasttrack_repo_file}"' "${SCRIPT_ROOT}/run_sdk_container")" -eq 2 ]] ||
     die "SDK container creation and entry must use the translated FastTrack repository path"
+[[ "$(grep -Fc -- '-e FASTTRACK_BASELINE_PACKAGES="${FASTTRACK_BASELINE_PACKAGES:-}"' \
+    "${SCRIPT_ROOT}/run_sdk_container")" -eq 2 ]] ||
+    die "SDK container creation and entry must preserve approved FastTrack baselines"
 if grep -Fq -- 'FASTTRACK_REPO_FILE="${FASTTRACK_REPO_FILE:+' "${SCRIPT_ROOT}/run_sdk_container"; then
     die "A hard-coded FastTrack repository path must not override the selected file"
 fi
@@ -121,6 +146,55 @@ if rpm_validate_fasttrack_packages "${work_dir}/root" >"${work_dir}/mismatch" 2>
     die "An older installed kernel must block the build"
 fi
 grep -q 'FastTrack version mismatch for kernel.x86_64' "${work_dir}/mismatch"
+
+FASTTRACK_BASELINE_PACKAGES="containerd2 runc"
+mock_candidates=$'containerd2\t0:2.3.8-2.azl3\taarch64\nrunc\t0:1.4.5-1.azl3\taarch64'
+mock_installed=$'containerd2\t2.3.8-5.azl3\t1\t1\tMicrosoft\t(none)\t1\taarch64\t0\tcontainerd2.src.rpm\nrunc\t1.4.6-2.azl3\t1\t1\tMicrosoft\t(none)\t1\taarch64\t0\trunc.src.rpm'
+touch "${RPM_STAGING_DIR}/containerd2-2.3.8-5.azl3.aarch64.rpm"
+touch "${RPM_STAGING_DIR}/runc-1.4.6-2.azl3.aarch64.rpm"
+BOARD=arm64-usr
+rpm_validate_fasttrack_packages "${work_dir}/root"
+grep -q 'FastTrack baseline verified against ACL staging: containerd2.aarch64 0:2.3.8-5.azl3' \
+    "${work_dir}/info.log"
+
+: > "${work_dir}/info.log"
+printf 'containerd2 runc\n' > "${FASTTRACK_REPO_FILE%/*}/fasttrack-baseline-packages"
+unset FASTTRACK_BASELINE_PACKAGES
+rpm_validate_fasttrack_packages "${work_dir}/root"
+grep -q 'FastTrack baseline verified against ACL staging: containerd2.aarch64 0:2.3.8-5.azl3' \
+    "${work_dir}/info.log" ||
+    die "FastTrack validation must read approved baselines from the repository sidecar"
+rm -f "${FASTTRACK_REPO_FILE%/*}/fasttrack-baseline-packages"
+if rpm_validate_fasttrack_packages "${work_dir}/root" >"${work_dir}/missing-baselines" 2>&1; then
+    die "Without the baseline sidecar, the staged RPM must not pass preview verification"
+fi
+grep -q 'FastTrack version mismatch for containerd2.aarch64' "${work_dir}/missing-baselines"
+FASTTRACK_BASELINE_PACKAGES="containerd2 runc"
+
+mock_installed="${mock_installed/2.3.8-5.azl3/2.3.8-4.azl3}"
+if rpm_validate_fasttrack_packages "${work_dir}/root" >"${work_dir}/staged-mismatch" 2>&1; then
+    die "An approved package must match the exact staged ACL RPM"
+fi
+grep -q 'expected staged ACL RPM 0:2.3.8-5.azl3' "${work_dir}/staged-mismatch"
+
+rm -f "${RPM_STAGING_DIR}/containerd2-2.3.8-5.azl3.aarch64.rpm"
+if rpm_validate_fasttrack_packages "${work_dir}/root" >"${work_dir}/missing-staged" 2>&1; then
+    die "An approved overlap with no staged ACL RPM must block"
+fi
+grep -q 'Expected exactly one staged ACL RPM for containerd2.aarch64, found 0' \
+    "${work_dir}/missing-staged"
+
+touch "${RPM_STAGING_DIR}/containerd2-2.3.8-5.azl3.aarch64.rpm"
+touch "${RPM_STAGING_DIR}/containerd2-2.3.8-4.azl3.aarch64.rpm"
+if rpm_validate_fasttrack_packages "${work_dir}/root" >"${work_dir}/ambiguous-staged" 2>&1; then
+    die "Multiple staged RPMs for an approved package must block"
+fi
+grep -q 'Expected exactly one staged ACL RPM for containerd2.aarch64, found 2' \
+    "${work_dir}/ambiguous-staged"
+
+unset FASTTRACK_BASELINE_PACKAGES
+mock_candidates=$'kernel\t0:6.6.100.1-2.azl3\tx86_64\nkernel-uvm\t0:6.6.100.1-2.azl3\tx86_64'
+rm -f "${RPM_STAGING_DIR}"/*.rpm
 
 new_kernel=$'kernel\t6.6.100.1-2.azl3\t1\t1\tMicrosoft\t(none)\t1\tx86_64\t0\tkernel.src.rpm'
 old_kernel=$'kernel\t6.6.100.1-1.azl3\t1\t1\tMicrosoft\t(none)\t1\tx86_64\t0\tkernel.src.rpm'

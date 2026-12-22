@@ -35,6 +35,20 @@ call_docker() {
         "${FAKE_DOCKER_STATUS:-up}" == "up" ]]; then
         printf 'Up 1 second\n'
     fi
+
+    if [[ "${command}" == "exec" ]]; then
+        local arg repo_file
+        for arg in "$@"; do
+            case "${arg}" in
+                FASTTRACK_REPO_FILE=/mnt/host/source/src/scripts/*)
+                    repo_file="${arg#FASTTRACK_REPO_FILE=/mnt/host/source/src/scripts/}"
+                    cmp -- "${FASTTRACK_REPO_FILE}" "${repo_file}"
+                    printf 'baselines\t%s\n' "$(<"${repo_file%/*}/fasttrack-baseline-packages")" \
+                        >> "${FAKE_DOCKER_LOG}"
+                    ;;
+            esac
+        done
+    fi
 }
 EOF
 
@@ -49,11 +63,13 @@ assert_docker_call() {
 
 run_container() {
     local mode="$1" signing_mode="$2" log="$3" status="${4:-up}" fasttrack_repo_file="${5:-}"
+    local fasttrack_baselines="${6:-}"
     (
         cd "${TEST_DIR}"
         ACL_IPE_MODE="${mode}" \
         ACL_IPE_SIGNING_MODE="${signing_mode}" \
         FASTTRACK_REPO_FILE="${fasttrack_repo_file}" \
+        FASTTRACK_BASELINE_PACKAGES="${fasttrack_baselines}" \
         FAKE_DOCKER_LOG="${log}" \
         FAKE_DOCKER_STATUS="${status}" \
             ./run_sdk_container -C fake-sdk -n reused-container -- true
@@ -61,14 +77,30 @@ run_container() {
 }
 
 test_fasttrack_repo_forwarded() {
-    local log="${TEST_DIR}/fasttrack.log"
     local repo_file="${TEST_DIR}/custom-preview.repo"
+    local status packages log staged_path previous_path=""
     printf '[fasttrack-preview]\n' > "${repo_file}"
-    : > "${log}"
 
-    run_container disabled ephemeral "${log}" up "${repo_file}"
-    grep -Fq $'\t-e\tFASTTRACK_REPO_FILE=/mnt/host/source/src/scripts/custom-preview.repo\t' "${log}" ||
-        { echo "Translated FastTrack repository path was not forwarded" >&2; return 1; }
+    for status in up stopped; do
+        log="${TEST_DIR}/fasttrack-${status}.log"
+        packages=containerd2
+        if [[ "${status}" == stopped ]]; then
+            packages=runc
+        fi
+        run_container disabled ephemeral "${log}" "${status}" "${repo_file}" "${packages}"
+        grep -Fxq $'baselines\t'"${packages}" "${log}"
+        staged_path="$(awk -F '\t' '$1 == "exec" {
+            for (i = 2; i <= NF; i++) {
+                if ($i ~ /^FASTTRACK_REPO_FILE=/) {
+                    sub(/^FASTTRACK_REPO_FILE=\/mnt\/host\/source\/src\/scripts\//, "", $i)
+                    print $i
+                }
+            }
+        }' "${log}")"
+        [[ "${staged_path}" == __build__/fasttrack-repo.*/fasttrack-preview.repo ]]
+        [[ "${staged_path}" != "${previous_path}" && ! -e "${TEST_DIR}/${staged_path%/*}" ]]
+        previous_path="${staged_path}"
+    done
 }
 
 test_invalid_fasttrack_repo_rejected() {
@@ -95,7 +127,7 @@ test_mode_forwarded() {
     for mode in disabled audit; do
         for signing in ephemeral esrp; do
             : > "${log}"
-            run_container "${mode}" "${signing}" "${log}"
+            FASTTRACK_BASELINE_PACKAGES=containerd2 run_container "${mode}" "${signing}" "${log}"
             grep -Fq $'\t-e\tACL_IPE_MODE='"${mode}"$'\t' "${log}" ||
                 { echo "IPE mode ${mode} was not forwarded" >&2; return 1; }
             grep -Fq $'\t-e\tACL_IPE_SIGNING_MODE='"${signing}"$'\t' "${log}" ||
