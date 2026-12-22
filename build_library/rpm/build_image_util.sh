@@ -585,6 +585,45 @@ SSHD_KEYGEN_DROPIN
     sudo rm -f "${root_fs_dir}/usr/lib/systemd/system/multi-user.target.wants/sshd.service"
 }
 
+# ── Network: default DHCP configuration when coreos-init is not installed ────
+_configure_default_network_rpm() {
+    local root_fs_dir="$1"
+    local network_dir="${root_fs_dir}/usr/lib/systemd/network"
+
+    # coreos-init ships zz-default.network.  Azure Linux 4 has no coreos-init
+    # package yet (SKIP in package_catalog.4.0.yaml), and without a .network
+    # file systemd-networkd configures no interface.  Until the package is
+    # there, write the same default; this is a no-op once coreos-init is
+    # installed.
+    if [[ -e "${network_dir}/zz-default.network" ]]; then
+        return 0
+    fi
+
+    info "RPM mode: coreos-init is not installed; writing a default DHCP network file"
+    sudo mkdir -p "${network_dir}"
+    # Content of systemd/network/zz-default.network in flatcar/init
+    sudo tee "${network_dir}/zz-default.network" > /dev/null <<'DEFAULT_NETWORK'
+[Network]
+DHCP=yes
+KeepConfiguration=dhcp-on-stop
+IPv6AcceptRA=true
+
+[Match]
+Name=*
+Type=!loopback bridge tunnel vxlan wireguard
+Driver=!veth tun dummy
+Kind=!tun bridge gre veth wireguard
+
+[DHCP]
+UseMTU=true
+UseDomains=true
+
+[DHCPv4]
+RoutesToDNS=false
+DEFAULT_NETWORK
+    sudo chmod 0644 "${network_dir}/zz-default.network"
+}
+
 # ── Sudo: Flatcar-compatible sudoers policy ──────────────────────────────────
 _configure_sudo_rpm() {
     local root_fs_dir="$1"
@@ -1474,6 +1513,7 @@ finish_image_post_tmpfiles_rpm() {
 
     _remove_machine_id_rpm "${root_fs_dir}"
     _configure_ssh_rpm "${root_fs_dir}"
+    _configure_default_network_rpm "${root_fs_dir}"
     _configure_sudo_rpm "${root_fs_dir}"
     _fix_ntp_nfs_services_rpm "${root_fs_dir}"
     _remove_unused_flatcar_components_rpm "${root_fs_dir}"
