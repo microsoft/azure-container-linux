@@ -571,11 +571,18 @@ StandardInput=socket
 StandardError=journal
 SSHD_AT_SERVICE
     # Add drop-in to ensure host keys are generated before accepting connections
+    # Azure Linux 4 (Fedora lineage openssh) has no sshd-keygen.service: host keys
+    # are made by sshd-keygen@<type>.service, pulled in by sshd-keygen.target,
+    # which only the disabled sshd.service wants.
+    local sshd_keygen_unit="sshd-keygen.service"
+    if [[ "${AZL_RELEASEVER:-3.0}" != "3.0" ]]; then
+        sshd_keygen_unit="sshd-keygen.target"
+    fi
     sudo mkdir -p "${root_fs_dir}/usr/lib/systemd/system/sshd@.service.d"
-    sudo tee "${root_fs_dir}/usr/lib/systemd/system/sshd@.service.d/sshd-keygen.conf" > /dev/null <<'SSHD_KEYGEN_DROPIN'
+    sudo tee "${root_fs_dir}/usr/lib/systemd/system/sshd@.service.d/sshd-keygen.conf" > /dev/null <<SSHD_KEYGEN_DROPIN
 [Unit]
-Wants=sshd-keygen.service
-After=sshd-keygen.service
+Wants=${sshd_keygen_unit}
+After=${sshd_keygen_unit}
 SSHD_KEYGEN_DROPIN
     # Disable sshd.service (enabled by 90-default.preset) and enable sshd.socket instead
     printf "disable sshd.service\nenable sshd.socket\n" | \
