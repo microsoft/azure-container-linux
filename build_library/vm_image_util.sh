@@ -756,6 +756,8 @@ install_uki_oem_addon() {
     # Pass VM_TMP_ROOT as board_root so uki_addon.sh can read the EFI stub
     # from the image's mounted USR-A partition (${VM_TMP_ROOT}/usr/lib/systemd/boot/efi/).
     # disk_util mounts all partitions under VM_TMP_ROOT, including USR-A (read-only, verity).
+    # uki_addon.sh adds release-specific arguments, so name the release explicitly.
+    AZL_RELEASEVER="${AZL_RELEASEVER:-3.0}" \
     "${BUILD_LIBRARY_DIR}/rpm/uki_addon.sh" \
         "${esp_dir}" \
         "${oem_use}" \
