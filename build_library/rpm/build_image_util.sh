@@ -631,6 +631,37 @@ DEFAULT_NETWORK
     sudo chmod 0644 "${network_dir}/zz-default.network"
 }
 
+# ── Azure: ready report without WALinuxAgent (Azure Linux 4) ─────────────────
+_configure_azure_checkin_rpm() {
+    local root_fs_dir="$1"
+    local unit_dir="${root_fs_dir}/usr/lib/systemd/system"
+
+    # Azure fails a VM creation (OSProvisioningTimedOut) unless the guest
+    # reports "Ready" to the wire server.  On 3.0 WALinuxAgent does that;
+    # Azure Linux 4 has no walinuxagent-acl-config yet (see
+    # package_catalog.4.0.yaml).  Until it is there, the check-in unit of the
+    # afterburn package sends the report.  The unit only starts with
+    # ignition.platform.id=azure, which uki_addon.sh adds on Azure Linux 4.
+    if [[ "${AZL_RELEASEVER:-3.0}" == "3.0" ]]; then
+        return 0
+    fi
+    if [[ ! -f "${unit_dir}/afterburn-checkin.service" ]]; then
+        warn "RPM mode: afterburn-checkin.service not found; Azure VMs will not report ready"
+        return 0
+    fi
+
+    info "RPM mode: Statically enabling afterburn-checkin.service (via /usr .wants symlink)"
+    # Only on Azure itself, like acl-selinux-toggle.service: elsewhere there
+    # is no wire server and the unit would fail.
+    sudo mkdir -p "${unit_dir}/afterburn-checkin.service.d"
+    sudo tee "${unit_dir}/afterburn-checkin.service.d/10-acl-azure-only.conf" > /dev/null <<'CHECKIN_DROPIN'
+[Unit]
+ConditionVirtualization=microsoft
+CHECKIN_DROPIN
+    sudo mkdir -p "${unit_dir}/multi-user.target.wants"
+    sudo ln -sf ../afterburn-checkin.service "${unit_dir}/multi-user.target.wants/afterburn-checkin.service"
+}
+
 # ── Sudo: Flatcar-compatible sudoers policy ──────────────────────────────────
 _configure_sudo_rpm() {
     local root_fs_dir="$1"
@@ -1521,6 +1552,7 @@ finish_image_post_tmpfiles_rpm() {
     _remove_machine_id_rpm "${root_fs_dir}"
     _configure_ssh_rpm "${root_fs_dir}"
     _configure_default_network_rpm "${root_fs_dir}"
+    _configure_azure_checkin_rpm "${root_fs_dir}"
     _configure_sudo_rpm "${root_fs_dir}"
     _fix_ntp_nfs_services_rpm "${root_fs_dir}"
     _remove_unused_flatcar_components_rpm "${root_fs_dir}"
