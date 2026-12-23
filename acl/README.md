@@ -15,3 +15,4 @@ See [`acl/docs/`](docs/) for detailed guides:
 - [Platforms](docs/platforms.md) — supported platforms and OEM packages
 - [Testing](docs/testing.md) — Kola/Mantle framework, enforcing tests
 - [Build RPM Image](docs/BUILD_RPM_IMAGE_README.md) — building ACL images from RPMs
+- [FastTrack and PMC baselines](https://dev.azure.com/mariner-org/ACL/_git/acl-pipelines?path=/docs/fasttrack-pmc-baselines.md&version=GBmayansingh%2Ffasttrack-containerd2-26457) — when to update package baselines and how to keep ACL specs in sync (Azure DevOps access required; currently on the pipeline PR branch)
