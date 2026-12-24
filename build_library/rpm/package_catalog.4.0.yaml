@@ -31,6 +31,7 @@ packages:
   app-editors/vim-core: vim-minimal
   # was: walinuxagent-acl-config oras fuse fuse3-libs blobfuse2
   app-emulation/wa-linux-agent:
+    - walinuxagent-acl-config  # Pulls the matching ACL-patched WALinuxAgent.
     - fuse
     - fuse3-libs
   # was: coreos-cloudinit

@@ -3,6 +3,12 @@
 
 # Create waagent sub-dir if it doesn't exist
 mkdir -p "${rootfs}/usr/lib/waagent"
+waagent_config="/usr/lib/waagent/waagent.conf"
+sshd_keygen_unit='sshd-keygen\.service'
+if [[ -f "${rootfs}/usr/lib/waagent/waagent-acl.conf" ]]; then
+    waagent_config="/usr/lib/waagent/waagent-acl.conf"
+    sshd_keygen_unit='sshd-keygen\.target'
+fi
 # Move waagent.conf out of /etc to /usr/lib to preserve it in sysext
 if [[ -f "${rootfs}/etc/waagent.conf" ]]; then
     mv "${rootfs}/etc/waagent.conf" "${rootfs}/usr/lib/waagent/waagent.conf"
@@ -31,7 +37,7 @@ fi
 if [[ -f "${rootfs}/usr/lib/systemd/system/waagent.service" ]]; then
     # Insert ExecStartPre lines after the [Service] header
     sed -i \
-        '/^\[Service\]$/a ExecStartPre=/bin/bash -c '\''if [[ ! -e /etc/waagent.conf ]]; then ln -sf /usr/lib/waagent/waagent.conf /etc/waagent.conf; fi'\''' \
+        "/^\[Service\]$/a ExecStartPre=/bin/bash -c 'if [[ ! -e /etc/waagent.conf ]]; then ln -sf ${waagent_config} /etc/waagent.conf; fi'" \
         "${rootfs}/usr/lib/systemd/system/waagent.service"
 
     sed -i \
@@ -43,7 +49,7 @@ if [[ -f "${rootfs}/usr/lib/systemd/system/waagent.service" ]]; then
         "${rootfs}/usr/lib/systemd/system/waagent.service"
 
     if grep -qE '^Wants=.*\bsshd\.service\b' "${rootfs}/usr/lib/systemd/system/waagent.service" ||
-       ! grep -qE '^Wants=.*sshd-keygen\.service' "${rootfs}/usr/lib/systemd/system/waagent.service"; then
+       ! grep -qE "^Wants=([^[:space:]]+[[:space:]]+)*${sshd_keygen_unit}([[:space:]]|$)" "${rootfs}/usr/lib/systemd/system/waagent.service"; then
         echo "ERROR: unexpected waagent.service Wants= after mangle" >&2
         exit 1
     fi
