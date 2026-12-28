@@ -1,13 +1,13 @@
 %global debug_package %{nil}
 %define upstream_name containerd
 %define pmc_base_version 2.3.8
-%define pmc_base_release 1
+%define pmc_base_release 2
 %define commit_hash 016b29729935b9c36a2c20a88ec3a648f8550e2f
 
 Summary: Industry-standard container runtime
 Name: %{upstream_name}2
 Version: 2.3.8
-Release: 4%{?dist}
+Release: 5%{?dist}
 License: ASL 2.0
 Group: Tools/Container
 URL: https://www.containerd.io
@@ -21,9 +21,11 @@ Source2: containerd.toml
 Patch0:  multi-snapshotters-support.patch
 Patch1:  tardev-support.patch
 Patch2:  fix-TestCgroupNamespace-cgroupv1.patch
-Patch3: erofs-dmverity-referrers.patch
-Patch4: cri-inherit-pod-mcs.patch
-Patch5: fsmount-selinux-context.patch
+Patch3: CVE-2026-97044.patch
+Patch4: CVE-2026-97047.patch
+Patch5: erofs-dmverity-referrers.patch
+Patch6: cri-inherit-pod-mcs.patch
+Patch7: fsmount-selinux-context.patch
 
 %{?systemd_requires}
 
@@ -104,6 +106,10 @@ fi
 %dir /opt/containerd/lib
 
 %changelog
+* Tue Dec 22 2026 Mayank Singh <mayansingh@microsoft.com> - 2.3.8-5
+- Rebase PMC baseline to 2.3.8-2 and include FastTrack CVE fixes.
+- Retain ACL signed EROFS and SELinux patches.
+
 * Thu Dec 10 2026 Sean Dougherty <sdougherty@microsoft.com> - 2.3.8-4
 - Strip legacy quotes from SELinux context values before passing them to fsconfig.
 - Keep the kernel mount regression test.

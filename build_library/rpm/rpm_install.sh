@@ -11,6 +11,9 @@
 #                     If not set, falls back to RPM staging directory
 #   FASTTRACK_REPO_FILE - Optional FastTrack preview .repo file. Its packages
 #                        bypass the PMC cutoff and installed versions are checked.
+#   FASTTRACK_BASELINE_PACKAGES - Space-separated ACL spec overlaps approved by
+#                                 the baseline gate; installed versions must
+#                                 match exactly one RPM in local staging.
 #
 # REPOSITORY CONFIGURATION:
 #   - Local cache repository (if RPM_LOCAL_CACHE is set) - priority 1
@@ -25,9 +28,9 @@
 # Helper function to find RPM staging directory
 # =============================================================================
 rpm_get_staging_dir() {
-    local rpm_staging=""
+    local rpm_staging="${RPM_STAGING_DIR:-}"
     for candidate in \
-        "${RPM_STAGING_DIR}" \
+        "${rpm_staging}" \
         "/mnt/host/source/src/scripts/__build__/rpm-staging" \
         "${SCRIPT_ROOT}/../__build__/rpm-staging" \
         "__build__/rpm-staging"; do
@@ -435,6 +438,36 @@ rpm_validate_fasttrack_packages() {
     local installed_manifest_file="${2:-}"
     [[ -n "${FASTTRACK_REPO_FILE:-}" ]] || return 0
 
+    local baseline_packages="${FASTTRACK_BASELINE_PACKAGES:-}"
+    if [[ -z "${baseline_packages}" ]]; then
+        # The launcher stages the approvals beside the repo for the SDK login shell.
+        local repo_dir="${FASTTRACK_REPO_FILE%/*}"
+        if [[ "${repo_dir}" == "${FASTTRACK_REPO_FILE}" ]]; then
+            repo_dir="."
+        fi
+        local baseline_file="${repo_dir}/fasttrack-baseline-packages"
+        if [[ -f "${baseline_file}" ]]; then
+            if ! baseline_packages=$(cat "${baseline_file}"); then
+                error "Failed to read FastTrack baseline packages: ${baseline_file}"
+                return 1
+            fi
+        fi
+    fi
+
+    local -A approved_baselines=()
+    if [[ -n "${baseline_packages}" ]]; then
+        local -a baseline_names=()
+        read -r -a baseline_names <<< "${baseline_packages}"
+        local approved_package
+        for approved_package in "${baseline_names[@]}"; do
+            if [[ ! "${approved_package}" =~ ^[A-Za-z0-9+_.-]+$ ]]; then
+                error "Invalid package name in FASTTRACK_BASELINE_PACKAGES: ${approved_package}"
+                return 1
+            fi
+            approved_baselines["${approved_package}"]=1
+        done
+    fi
+
     local -a snapshot_args=()
     rpm_snapshot_args snapshot_args
     local arch=x86_64
@@ -473,13 +506,25 @@ rpm_validate_fasttrack_packages() {
     fi
 
     local -A installed_versions=()
-    local name version package_arch
+    local name version package_arch staged_evr checked=0
     while IFS=$'\t' read -r name version package_arch; do
         [[ -n "${name}" ]] || continue
-        installed_versions["${name}.${package_arch}"]+="${version}"$'\n'
+        if [[ -n "${approved_baselines["${name}"]:-}" ]]; then
+            if ! staged_evr=$(rpm_query_staged_package_evr "${name}" "${package_arch}"); then
+                return 1
+            fi
+            if [[ "${version}" != "${staged_evr}" ]]; then
+                error "FastTrack baseline-approved package ${name}.${package_arch} has installed ${version}, expected staged ACL RPM ${staged_evr}"
+                return 1
+            fi
+            info "FastTrack baseline verified against ACL staging: ${name}.${package_arch} ${version}"
+            checked=$((checked + 1))
+        else
+            installed_versions["${name}.${package_arch}"]+="${version}"$'\n'
+        fi
     done <<< "${installed}"
 
-    local expected actual checked=0
+    local expected actual
     while IFS=$'\t' read -r name expected package_arch; do
         [[ -n "${name}" ]] || continue
         if [[ -z "${expected}" || -z "${package_arch}" ]]; then
@@ -498,7 +543,43 @@ rpm_validate_fasttrack_packages() {
             checked=$((checked + 1))
         done <<< "${actual}"
     done <<< "${candidates}"
-    info "FastTrack verification: ${checked} installed packages match preview candidates"
+    info "FastTrack verification: ${checked} installed packages match their expected versions"
+}
+
+rpm_query_staged_package_evr() {
+    local package="$1" package_arch="$2"
+    local staging_dir
+    staging_dir=$(rpm_get_staging_dir)
+    if [[ -z "${staging_dir}" || ! -d "${staging_dir}" ]]; then
+        error "RPM staging directory is unavailable while verifying ${package}.${package_arch}"
+        return 1
+    fi
+
+    local rpm_file metadata staged_name staged_evr staged_arch
+    local -a matches=()
+    while IFS= read -r -d '' rpm_file; do
+        if ! metadata=$(rpm -qp \
+            --qf $'%{NAME}\t%{EPOCHNUM}:%{VERSION}-%{RELEASE}\t%{ARCH}\n' \
+            "${rpm_file}"); then
+            error "Failed to read staged RPM metadata from ${rpm_file}"
+            return 1
+        fi
+        IFS=$'\t' read -r staged_name staged_evr staged_arch <<< "${metadata}"
+        if [[ -z "${staged_name}" || -z "${staged_evr}" || -z "${staged_arch}" ]]; then
+            error "Invalid staged RPM metadata from ${rpm_file}"
+            return 1
+        fi
+        if [[ "${staged_name}" == "${package}" && "${staged_arch}" == "${package_arch}" ]]; then
+            matches+=("${staged_evr}")
+        fi
+    done < <(find "${staging_dir}" -type f \
+        -name "${package}-*.${package_arch}.rpm" -print0)
+
+    if [[ ${#matches[@]} -ne 1 ]]; then
+        error "Expected exactly one staged ACL RPM for ${package}.${package_arch}, found ${#matches[@]}"
+        return 1
+    fi
+    printf '%s\n' "${matches[0]}"
 }
 
 # Install RPM packages to image using dnf5
@@ -1372,6 +1453,7 @@ rpm_cleanup_build_dir() {
 # Export functions
 export -f rpm_snapshot_args
 export -f rpm_validate_fasttrack_packages
+export -f rpm_query_staged_package_evr
 export -f rpm_install_package_using_portage_name
 export -f rpm_get_staging_dir
 export -f rpm_install_init
