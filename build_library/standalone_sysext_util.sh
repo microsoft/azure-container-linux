@@ -78,8 +78,11 @@ _parse_sysexts_yaml() {
         return 1
     fi
 
+    # A package entry may also carry 'releases': the Azure Linux releases it is
+    # installed on (package names differ between releases).  Without it the
+    # package is installed on every release.
     local result
-    result=$(ARCHVAL="${arch}" TAGVALS="${tag_vals}" \
+    result=$(ARCHVAL="${arch}" TAGVALS="${tag_vals}" RELVAL="${AZL_RELEASEVER:-3.0}" \
     yq eval -r "
         .sysexts[]
         ${mode_select}
@@ -87,6 +90,7 @@ _parse_sysexts_yaml() {
         ${tag_select}
         | .name + \"|\" + ([.packages[]
             | select(tag == \"!!str\" or .archs == null or (.archs[] | select(. == env(ARCHVAL))))
+            | select(tag == \"!!str\" or .releases == null or (.releases[] | select((. | tostring) == strenv(RELVAL))))
             | (select(tag == \"!!str\") // .name)]
             | join(\"&\"))
     " "${yaml_file}")

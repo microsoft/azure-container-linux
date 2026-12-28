@@ -23,10 +23,13 @@
 #                  In RPM mode, each name is first checked against the RPM repos;
 #                  if not found, it falls back to the portage-to-RPM catalog.
 #                  Each entry can be a plain string or an object with 'name' and
-#                  'archs' fields for per-package architecture filtering:
+#                  optional 'archs' and 'releases' fields for per-package
+#                  architecture and Azure Linux release filtering:
 #                    - qemu-img              # installed on all architectures
 #                    - name: qemu-kvm        # installed only on amd64
 #                      archs: [amd64]
+#                    - name: wget2-wget      # installed only on Azure Linux 4.0
+#                      releases: ["4.0"]
 #      mode      — "embedded" or "standalone" (required).
 #                  "embedded" sysexts are placed on the /usr filesystem inside the
 #                  image and activated at boot.  "standalone" sysexts are built as
