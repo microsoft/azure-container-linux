@@ -59,6 +59,7 @@ function build_specs() {
         SRPM_PACK_LIST="${package_build_list[*]}" \
         SPECS_DIR="${SPECS_DIR}" \
         QUICK_REBUILD_PACKAGES=y \
+        DELTA_FETCH=n \
         PRECACHE=n \
         CONFIG_FILE= \
         REBUILD_TOOLS=y \
