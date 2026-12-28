@@ -162,7 +162,13 @@ case "${AZL_RELEASEVER}" in
     4.0) PMC_SECONDARY_REPO="microsoft" ;;
     *)   PMC_SECONDARY_REPO="extended" ;;
 esac
-PMC_ROOT="https://packages.microsoft.com/azurelinux/${AZL_RELEASEVER}/${AZL_REPO_CHANNEL}"
+# Azure Linux 4.0: the beta channel is under azurelinux/4.0/, the prod and
+# preview channels are under azurelinux/4/.
+PMC_RELEASE_DIR="${AZL_RELEASEVER}"
+if [[ "${AZL_RELEASEVER}" == "4.0" && "${AZL_REPO_CHANNEL}" != "beta" ]]; then
+    PMC_RELEASE_DIR="4"
+fi
+PMC_ROOT="https://packages.microsoft.com/azurelinux/${PMC_RELEASE_DIR}/${AZL_REPO_CHANNEL}"
 PMC_BASE="${PMC_ROOT}/base/${ARCH}"
 PMC_SECONDARY="${PMC_ROOT}/${PMC_SECONDARY_REPO}/${ARCH}"
 

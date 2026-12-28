@@ -26,6 +26,9 @@
 #   AZL_RELEASEVER   - Azure Linux release to build against (default: 3.0)
 #   AZL_REPO_CHANNEL - packages.microsoft.com channel. Derived from
 #                      AZL_RELEASEVER when unset: 4.0 -> beta, otherwise prod.
+#                      Azure Linux 4.0 has two layouts: the beta channel under
+#                      azurelinux/4.0/beta (not updated since August 2026) and
+#                      the prod and preview channels under azurelinux/4/.
 
 AZL_RELEASEVER="${AZL_RELEASEVER:-3.0}"
 if [[ -z "${AZL_REPO_CHANNEL:-}" ]]; then
@@ -35,6 +38,16 @@ if [[ -z "${AZL_REPO_CHANNEL:-}" ]]; then
     esac
 fi
 export AZL_RELEASEVER AZL_REPO_CHANNEL
+
+# Directory of the release under https://packages.microsoft.com/azurelinux/.
+# '$releasever' is left for dnf to fill in, as before.
+azl_repo_release_dir() {
+    if [[ "${AZL_RELEASEVER}" == "4.0" && "${AZL_REPO_CHANNEL}" != "beta" ]]; then
+        echo "4"
+    else
+        echo '$releasever'
+    fi
+}
 
 # =============================================================================
 # Helper function to find RPM staging directory
@@ -227,7 +240,7 @@ EOF
     sudo tee "${repo_dir}/azurelinux-bootstrap.repo" > /dev/null <<EOF
 [azurelinux-bootstrap]
 name=Azure Linux Bootstrap \$releasever \$basearch
-baseurl=https://packages.microsoft.com/azurelinux/\$releasever/${AZL_REPO_CHANNEL}/base/\$basearch
+baseurl=https://packages.microsoft.com/azurelinux/$(azl_repo_release_dir)/${AZL_REPO_CHANNEL}/base/\$basearch
 gpgkey=file:///etc/pki/rpm-gpg/MICROSOFT-RPM-GPG-KEY
 gpgcheck=1
 repo_gpgcheck=1
