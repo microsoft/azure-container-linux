@@ -225,7 +225,15 @@ build_standalone_sysext_images() {
         # Sysext name + packages as positional args
         sysext_flags+=("${name}" "${pkg_args[@]}")
 
-        sudo "${build_sysext_env[@]}" "${SCRIPT_ROOT}/build_sysext" "${sysext_flags[@]}"
+        # Python is removed from a sysext root as it is from the base image.
+        # kola-testing keeps it on Azure Linux 4, where wget2 needs libpython.
+        local -a sysext_env=("${build_sysext_env[@]}")
+        if [[ "${PACKAGE_SOURCE_MODE:-}" == "RPM" && "${name}" == "kola-testing" &&
+              "${AZL_RELEASEVER:-3.0}" != "3.0" ]]; then
+            sysext_env+=("RPM_PRESERVE_PYTHON=1")
+        fi
+
+        sudo "${sysext_env[@]}" "${SCRIPT_ROOT}/build_sysext" "${sysext_flags[@]}"
 
         # Move sysext artifacts to output directory
         local to_move

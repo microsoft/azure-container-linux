@@ -119,11 +119,25 @@ sysexts:
     tags:
       - kola
     packages:
-      - git                     # sysext.custom-docker.sysext
-      - glib-devel              # acl.basic/DbusPerms
-      - ntp                     # acl.internet/NTPDate
+      # Azure Linux 4 follows Fedora's package names, so most entries differ
+      # by release.
+      - name: git               # sysext.custom-docker.sysext
+        releases: ["3.0"]
+      - name: git-core          # the git binary without the perl porcelain
+        releases: ["4.0"]
+      - name: glib-devel        # acl.basic/DbusPerms (gdbus)
+        releases: ["3.0"]
+      - name: glib2             # gdbus; glib-devel is GLib 1.2 on Azure Linux 4
+        releases: ["4.0"]
+      - name: ntp               # acl.internet/NTPDate
+        releases: ["3.0"]       # Azure Linux 4 has no package with ntpdate
       - rsync                   # docker.userns
-      - wget                    # coreos.tls.fetch-urls
+      - name: wget              # coreos.tls.fetch-urls
+        releases: ["3.0"]
+      - name: wget2-wget        # /usr/bin/wget for wget2
+        releases: ["4.0"]
+      - name: python3-libs      # wget2 needs libpython (through libunbound),
+        releases: ["4.0"]       # which the base image does not keep
 
   - name: lisa-testing
     mode: standalone
