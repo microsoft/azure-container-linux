@@ -451,6 +451,26 @@ ipe_report_probe_matrix() {
     [[ "${result}" == PASS ]]
 }
 
+# Reads a containerd config dump on stdin and fails unless it selects the
+# signed-EROFS profile that an active IPE policy requires.
+ipe_check_erofs_profile() {
+    awk '
+        {
+            gsub(/\047/, "\"")
+            sub(/^[[:space:]]+/, "")
+            sub(/[[:space:]]+$/, "")
+        }
+        /^\[/ { section = $0 }
+        section == "[plugins.\"io.containerd.snapshotter.v1.erofs\"]" &&
+            /^enable_dmverity_referrers =/ { referrers = ($0 == "enable_dmverity_referrers = true") }
+        section == "[plugins.\"io.containerd.cri.v1.images\"]" &&
+            /^snapshotter =/ { snapshotter = ($0 == "snapshotter = \"erofs\"") }
+        section == "[plugins.\"io.containerd.service.v1.diff-service\"]" &&
+            /^default =/ { differ = ($0 == "default = [\"erofs\", \"walking\"]") }
+        END { if (!referrers || !snapshotter || !differ) exit 1 }
+    '
+}
+
 # Sourcing exposes the helpers to host tests without running guest assertions.
 # Stdin scripts have no BASH_SOURCE path, so they still execute on the guest.
 if [[ -n "${BASH_SOURCE[0]:-}" && "${BASH_SOURCE[0]}" != "${0}" ]]; then
@@ -531,28 +551,14 @@ containerd_cmdline="$(tr '\0' ' ' < "/proc/${containerd_pid}/cmdline")" ||
     fail "containerd is not using the IPE-selected config"
 containerd_defaults="$(/usr/bin/containerd config default)" ||
     fail "could not read containerd's default configuration"
-if grep -Eq '^[[:space:]]*enable_dmverity_referrers[[:space:]]*=' <<< "${containerd_defaults}"; then
-    if ! /usr/bin/containerd --config /run/containerd/acl-config.toml config dump |
-        awk '
-            {
-                gsub(/\047/, "\"")
-                sub(/^[[:space:]]+/, "")
-                sub(/[[:space:]]+$/, "")
-            }
-            /^\[/ { section = $0 }
-            section == "[plugins.\"io.containerd.snapshotter.v1.erofs\"]" &&
-                /^enable_dmverity_referrers =/ { referrers = ($0 == "enable_dmverity_referrers = true") }
-            section == "[plugins.\"io.containerd.cri.v1.images\"]" &&
-                /^snapshotter =/ { snapshotter = ($0 == "snapshotter = \"erofs\"") }
-            section == "[plugins.\"io.containerd.service.v1.diff-service\"]" &&
-                /^default =/ { differ = ($0 == "default = [\"erofs\", \"walking\"]") }
-            END { if (!referrers || !snapshotter || !differ) exit 1 }
-        '; then
-        fail "effective containerd config does not enable the expected EROFS profile."
-    fi
-else
-    echo "Containerd lacks dm-verity referrer support. Skipping EROFS config assertion."
-fi
+# The node selector may fall back to the base config in audit mode, but a
+# built IPE image must ship a containerd with dm-verity referrer support.
+grep -Eq '^[[:space:]]*enable_dmverity_referrers[[:space:]]*=' <<< "${containerd_defaults}" ||
+    fail "containerd lacks dm-verity referrer support; the image must ship the ACL containerd2 build."
+grep -Fq '"/usr/share/containerd/acl-erofs.toml"' /run/containerd/acl-config.toml ||
+    fail "containerd selected the base profile fallback instead of the EROFS profile."
+/usr/bin/containerd --config /run/containerd/acl-config.toml config dump | ipe_check_erofs_profile ||
+    fail "effective containerd config does not enable the expected EROFS profile."
 
 policy="$(cat "${POLICY_DIR}/policy")"
 grep -Fq "DEFAULT op=EXECUTE action=DENY" <<< "${policy}" ||
