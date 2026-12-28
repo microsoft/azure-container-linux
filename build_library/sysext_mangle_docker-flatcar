@@ -5,11 +5,18 @@ rootfs="${1}"
 : "${PACKAGE_SOURCE_MODE:=PORTAGE}"
 
 # In RPM mode, moby-engine has 'Requires: containerd' which pulls in
-# containerd2 + runc.  These are already provided by the containerd-flatcar
+# containerd + runc.  These are already provided by the containerd-flatcar
 # sysext, so strip them here to avoid redundant files.
+# The containerd package is named containerd2 on Azure Linux 3 and containerd
+# on Azure Linux 4, so ask rpm which installed package provides 'containerd'.
 if [[ "${PACKAGE_SOURCE_MODE}" == "RPM" ]]; then
-  echo ">>> NOTICE: $0: removing containerd/runc (provided by containerd-flatcar sysext)"
-  rpm --root="${rootfs}" -e --nodeps --noscripts containerd2 runc
+  if ! containerd_pkg="$(rpm --root="${rootfs}" -q --whatprovides containerd --qf '%{NAME}\n')"; then
+    echo ">>> ERROR: $0: no installed package provides containerd: ${containerd_pkg}" >&2
+    exit 1
+  fi
+  echo ">>> NOTICE: $0: removing ${containerd_pkg//$'\n'/ } and runc (provided by containerd-flatcar sysext)"
+  # shellcheck disable=SC2086  # one package name per line, split on purpose
+  rpm --root="${rootfs}" -e --nodeps --noscripts ${containerd_pkg} runc
 fi
 
 # Remove debug and contrib
