@@ -12,7 +12,7 @@
 #   FASTTRACK_REPO_FILE - Optional FastTrack preview .repo file. Its packages
 #                        bypass the PMC cutoff and installed versions are checked.
 #   FASTTRACK_BASELINE_PACKAGES - Space-separated ACL spec overlaps approved by
-#                                 the baseline gate; mismatched versions must
+#                                 the baseline gate; installed versions must
 #                                 match exactly one RPM in local staging.
 #
 # REPOSITORY CONFIGURATION:
@@ -454,15 +454,17 @@ rpm_validate_fasttrack_packages() {
         fi
     fi
 
-    local -a approved_baselines=()
+    local -A approved_baselines=()
     if [[ -n "${baseline_packages}" ]]; then
-        read -r -a approved_baselines <<< "${baseline_packages}"
+        local -a baseline_names=()
+        read -r -a baseline_names <<< "${baseline_packages}"
         local approved_package
-        for approved_package in "${approved_baselines[@]}"; do
+        for approved_package in "${baseline_names[@]}"; do
             if [[ ! "${approved_package}" =~ ^[A-Za-z0-9+_.-]+$ ]]; then
                 error "Invalid package name in FASTTRACK_BASELINE_PACKAGES: ${approved_package}"
                 return 1
             fi
+            approved_baselines["${approved_package}"]=1
         done
     fi
 
@@ -504,13 +506,25 @@ rpm_validate_fasttrack_packages() {
     fi
 
     local -A installed_versions=()
-    local name version package_arch
+    local name version package_arch staged_evr checked=0
     while IFS=$'\t' read -r name version package_arch; do
         [[ -n "${name}" ]] || continue
-        installed_versions["${name}.${package_arch}"]+="${version}"$'\n'
+        if [[ -n "${approved_baselines["${name}"]:-}" ]]; then
+            if ! staged_evr=$(rpm_query_staged_package_evr "${name}" "${package_arch}"); then
+                return 1
+            fi
+            if [[ "${version}" != "${staged_evr}" ]]; then
+                error "FastTrack baseline-approved package ${name}.${package_arch} has installed ${version}, expected staged ACL RPM ${staged_evr}"
+                return 1
+            fi
+            info "FastTrack baseline verified against ACL staging: ${name}.${package_arch} ${version}"
+            checked=$((checked + 1))
+        else
+            installed_versions["${name}.${package_arch}"]+="${version}"$'\n'
+        fi
     done <<< "${installed}"
 
-    local expected actual checked=0
+    local expected actual
     while IFS=$'\t' read -r name expected package_arch; do
         [[ -n "${name}" ]] || continue
         if [[ -z "${expected}" || -z "${package_arch}" ]]; then
@@ -522,28 +536,6 @@ rpm_validate_fasttrack_packages() {
         while IFS= read -r version; do
             [[ -n "${version}" ]] || continue
             if [[ "${version}" != "${expected}" ]]; then
-                local baseline_approved=false
-                local approved_package
-                for approved_package in "${approved_baselines[@]}"; do
-                    if [[ "${approved_package}" == "${name}" ]]; then
-                        baseline_approved=true
-                        break
-                    fi
-                done
-                if [[ "${baseline_approved}" == true ]]; then
-                    local staged_evr
-                    if ! staged_evr=$(rpm_query_staged_package_evr \
-                        "${name}" "${package_arch}"); then
-                        return 1
-                    fi
-                    if [[ "${version}" != "${staged_evr}" ]]; then
-                        error "FastTrack baseline-approved package ${name}.${package_arch} has installed ${version}, expected staged ACL RPM ${staged_evr}"
-                        return 1
-                    fi
-                    info "FastTrack baseline verified against ACL staging: ${name}.${package_arch} ${version}"
-                    checked=$((checked + 1))
-                    continue
-                fi
                 error "FastTrack version mismatch for ${name}.${package_arch}: installed ${version}, expected ${expected}"
                 return 1
             fi
@@ -551,7 +543,7 @@ rpm_validate_fasttrack_packages() {
             checked=$((checked + 1))
         done <<< "${actual}"
     done <<< "${candidates}"
-    info "FastTrack verification: ${checked} installed packages match preview candidates"
+    info "FastTrack verification: ${checked} installed packages match their expected versions"
 }
 
 rpm_query_staged_package_evr() {

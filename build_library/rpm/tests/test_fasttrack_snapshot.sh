@@ -171,6 +171,23 @@ fi
 grep -q 'FastTrack version mismatch for containerd2.aarch64' "${work_dir}/missing-baselines"
 FASTTRACK_BASELINE_PACKAGES="containerd2 runc"
 
+(
+    mock_installed="${mock_installed/2.3.8-5.azl3/2.3.8-2.azl3}"
+    if rpm_validate_fasttrack_packages "${work_dir}/root" >"${work_dir}/preview-instead-of-staged" 2>&1; then
+        die "An approved package must match staging even when it matches the preview"
+    fi
+    grep -q 'expected staged ACL RPM 0:2.3.8-5.azl3' "${work_dir}/preview-instead-of-staged"
+)
+
+(
+    mock_candidates="${mock_candidates/$'2.3.8-2.azl3\taarch64'/$'2.3.8-2.azl3\tnoarch'}"
+    mock_installed="${mock_installed/2.3.8-5.azl3/2.3.8-4.azl3}"
+    if rpm_validate_fasttrack_packages "${work_dir}/root" >"${work_dir}/preview-arch-differs" 2>&1; then
+        die "An installed approved package must match staging even if the preview architecture differs"
+    fi
+    grep -q 'expected staged ACL RPM 0:2.3.8-5.azl3' "${work_dir}/preview-arch-differs"
+)
+
 mock_installed="${mock_installed/2.3.8-5.azl3/2.3.8-4.azl3}"
 if rpm_validate_fasttrack_packages "${work_dir}/root" >"${work_dir}/staged-mismatch" 2>&1; then
     die "An approved package must match the exact staged ACL RPM"
