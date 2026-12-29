@@ -242,7 +242,9 @@ incompatible with signed EROFS, confirmed IPE `enforce=0` selects the base
 config as a fallback, without signed-referrer support. The selector checks
 flag support in `containerd config default` before validating the merged
 configuration and reports unsupported binaries separately from configuration-read
-failures.
+failures. The container smoke and IPE audit tests do not accept that fallback:
+when IPE is active, they fail if containerd lacks referrer support or the
+effective config does not select the signed-EROFS profile.
 
 The GitHub PR entrypoint (`.pipelines/github-pr-validation.yml`) opts into IPE
 audit with ephemeral signing for both AMD64 and ARM64 Azure builds. It runs the
