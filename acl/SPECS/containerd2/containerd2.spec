@@ -1,13 +1,13 @@
 %global debug_package %{nil}
 %define upstream_name containerd
 %define pmc_base_version 2.3.8
-%define pmc_base_release 1
+%define pmc_base_release 2
 %define commit_hash 016b29729935b9c36a2c20a88ec3a648f8550e2f
 
 Summary: Industry-standard container runtime
 Name: %{upstream_name}2
 Version: 2.3.8
-Release: 2%{?dist}
+Release: 3%{?dist}
 License: ASL 2.0
 Group: Tools/Container
 URL: https://www.containerd.io
@@ -21,7 +21,9 @@ Source2: containerd.toml
 Patch0:  multi-snapshotters-support.patch
 Patch1:  tardev-support.patch
 Patch2:  fix-TestCgroupNamespace-cgroupv1.patch
-Patch3: erofs-dmverity-referrers.patch
+Patch3: CVE-2026-97044.patch
+Patch4: CVE-2026-97047.patch
+Patch5: erofs-dmverity-referrers.patch
 
 %{?systemd_requires}
 
@@ -102,6 +104,10 @@ fi
 %dir /opt/containerd/lib
 
 %changelog
+* Mon Dec 28 2026 Sean Dougherty <sdougherty@microsoft.com> - 2.3.8-3
+- Rebase PMC baseline to 2.3.8-2 and include FastTrack CVE fixes
+  for CVE-2026-97044 and CVE-2026-97047 (backport of #196).
+
 * Tue Dec 08 2026 Dallas Delaney <dadelan@microsoft.com> - 2.3.8-2
 - Update signed EROFS referrer patch to include mapper race fixes and
   signature fallback to unsigned EROFS.
