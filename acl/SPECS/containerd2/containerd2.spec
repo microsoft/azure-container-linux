@@ -7,7 +7,7 @@
 Summary: Industry-standard container runtime
 Name: %{upstream_name}2
 Version: 2.3.8
-Release: 5%{?dist}
+Release: 6%{?dist}
 License: ASL 2.0
 Group: Tools/Container
 URL: https://www.containerd.io
@@ -26,6 +26,8 @@ Patch4: CVE-2026-97047.patch
 Patch5: erofs-dmverity-referrers.patch
 Patch6: cri-inherit-pod-mcs.patch
 Patch7: fsmount-selinux-context.patch
+Patch8: explicit-mount-label-precedence.patch
+Patch9: erofs-selinux-mount-devices.patch
 
 %{?systemd_requires}
 
@@ -106,6 +108,10 @@ fi
 %dir /opt/containerd/lib
 
 %changelog
+* Mon Dec 28 2026 Sean Dougherty <sdougherty@microsoft.com> - 2.3.8-6
+- Give explicit SELinux mount labels precedence over snapshotter defaults.
+- Isolate EROFS dm-verity devices by SELinux mount label.
+
 * Tue Dec 22 2026 Mayank Singh <mayansingh@microsoft.com> - 2.3.8-5
 - Rebase PMC baseline to 2.3.8-2 and include FastTrack CVE fixes.
 - Retain ACL signed EROFS and SELinux patches.
