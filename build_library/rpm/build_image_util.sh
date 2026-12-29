@@ -631,6 +631,49 @@ DEFAULT_NETWORK
     sudo chmod 0644 "${network_dir}/zz-default.network"
 }
 
+# ── Sysext: reload after the merge when coreos-init is not installed ─────────
+_configure_ensure_sysext_rpm() {
+    local root_fs_dir="$1"
+    local unit_dir="${root_fs_dir}/usr/lib/systemd/system"
+
+    # coreos-init ships ensure-sysext.service.  Once systemd-sysext.service has
+    # merged the extensions it reloads systemd and restarts the main targets,
+    # so that units delivered by a sysext (containerd, docker, waagent) are
+    # seen and started.  Azure Linux 4 has no coreos-init package yet (SKIP in
+    # package_catalog.4.0.yaml).  Until the package is there, write the same
+    # unit; this is a no-op once coreos-init is installed.
+    if [[ -e "${unit_dir}/ensure-sysext.service" ]]; then
+        return 0
+    fi
+
+    info "RPM mode: coreos-init is not installed; writing ensure-sysext.service"
+    sudo mkdir -p "${unit_dir}/sysinit.target.wants"
+    # Content of systemd/system/ensure-sysext.service in flatcar/init
+    sudo tee "${unit_dir}/ensure-sysext.service" > /dev/null <<'ENSURE_SYSEXT'
+[Unit]
+BindsTo=systemd-sysext.service
+After=systemd-sysext.service
+DefaultDependencies=no
+# Keep in sync with systemd-sysext.service
+ConditionDirectoryNotEmpty=|/etc/extensions
+ConditionDirectoryNotEmpty=|/run/extensions
+ConditionDirectoryNotEmpty=|/var/lib/extensions
+ConditionDirectoryNotEmpty=|/usr/local/lib/extensions
+ConditionDirectoryNotEmpty=|/usr/lib/extensions
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/systemctl daemon-reload
+ExecStart=/usr/bin/systemctl restart --no-block sockets.target timers.target multi-user.target
+[Install]
+WantedBy=sysinit.target
+ENSURE_SYSEXT
+    sudo chmod 0644 "${unit_dir}/ensure-sysext.service"
+    # flatcar/init enables the unit with this link
+    sudo ln -sf ../ensure-sysext.service \
+        "${unit_dir}/sysinit.target.wants/ensure-sysext.service"
+}
+
 # ── Azure: ready report without WALinuxAgent (Azure Linux 4) ─────────────────
 _configure_azure_checkin_rpm() {
     local root_fs_dir="$1"
@@ -1552,6 +1595,7 @@ finish_image_post_tmpfiles_rpm() {
     _remove_machine_id_rpm "${root_fs_dir}"
     _configure_ssh_rpm "${root_fs_dir}"
     _configure_default_network_rpm "${root_fs_dir}"
+    _configure_ensure_sysext_rpm "${root_fs_dir}"
     _configure_azure_checkin_rpm "${root_fs_dir}"
     _configure_sudo_rpm "${root_fs_dir}"
     _fix_ntp_nfs_services_rpm "${root_fs_dir}"
