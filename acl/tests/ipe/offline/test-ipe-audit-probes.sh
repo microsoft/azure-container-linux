@@ -302,8 +302,38 @@ test_probe_matrix_summary() (
     grep -Fq 'reason=missing-stdout' <<< "${output}"
 )
 
+test_erofs_profile() {
+    local expected stock_containerd no_referrers config
+    expected="version = 3
+[plugins]
+  [plugins.'io.containerd.cri.v1.images']
+    snapshotter = 'erofs'
+  [plugins.'io.containerd.service.v1.diff-service']
+    default = ['erofs', 'walking']
+  [plugins.'io.containerd.snapshotter.v1.erofs']
+    enable_dmverity_referrers = true"
+    ipe_check_erofs_profile <<< "${expected}"
+
+    # Stock containerd2 without the ACL referrer patch falls back to overlayfs.
+    stock_containerd="version = 3
+[plugins]
+  [plugins.'io.containerd.cri.v1.images']
+    snapshotter = 'overlayfs'
+  [plugins.'io.containerd.service.v1.diff-service']
+    default = ['walking']"
+    no_referrers="${expected/enable_dmverity_referrers = true/}"
+    for config in "${stock_containerd}" "${no_referrers}" \
+        "${expected/enable_dmverity_referrers = true/enable_dmverity_referrers = false}"; do
+        if ipe_check_erofs_profile <<< "${config}"; then
+            echo "EROFS profile check accepted a config without signed EROFS" >&2
+            return 1
+        fi
+    done
+}
+
 test_inventory
 test_target_events
+test_erofs_profile
 test_probe_payload
 test_capture
 test_execution_and_reporting

@@ -40,9 +40,29 @@ run_overlayfs_smoke_test() {
     sleep 2
 }
 
-# Exit successfully when the additional EROFS test does not apply.
+# Reads a containerd config dump on stdin. An active IPE policy requires the
+# EROFS profile, so a fallback to another snapshotter is a failure, not a skip.
+require_erofs_snapshotter() {
+    local key eq value section="" snapshotter=""
+
+    # Find "snapshotter = '...'" in the [plugins.'io.containerd.cri.v1.images'] table.
+    # read splits each line into key, "=", and the rest, trimming outer whitespace.
+    while read -r key eq value || [[ -n "${key}" ]]; do
+        if [[ "${key}" == \[* ]]; then
+            section="${key//\"/\'}"
+        elif [[ "${section}" == "[plugins.'io.containerd.cri.v1.images']" && "${key}" == snapshotter && "${eq}" == "=" ]]; then
+            snapshotter="${value//[\"\']/}"
+        fi
+    done
+
+    [[ -n "${snapshotter}" ]] || fail "Could not determine the effective CRI snapshotter"
+    [[ "${snapshotter}" == erofs ]] ||
+        fail "IPE policy is active, but the effective CRI snapshotter is ${snapshotter}, not erofs"
+}
+
+# Exit successfully when IPE is off; the EROFS test applies only with active IPE.
 require_erofs_profile() {
-    local containerd_pid containerd_cmdline effective_config snapshotter
+    local containerd_pid containerd_cmdline effective_config
 
     if [[ ! -r /sys/kernel/security/ipe/policies/acl_ipe_boot_policy/active ]] ||
         [[ "$(< /sys/kernel/security/ipe/policies/acl_ipe_boot_policy/active)" != 1 ]]; then
@@ -56,26 +76,11 @@ require_erofs_profile() {
     containerd_cmdline="$(tr '\0' ' ' < "/proc/${containerd_pid}/cmdline")"
     [[ " ${containerd_cmdline} " == *" --config /run/containerd/acl-config.toml "* ]] ||
         fail "Containerd is not using the IPE-selected config"
+    grep -Fq '"/usr/share/containerd/acl-erofs.toml"' /run/containerd/acl-config.toml ||
+        fail "Containerd selected the base profile fallback instead of the EROFS profile"
 
     effective_config="$(containerd --config /run/containerd/acl-config.toml config dump)"
-    snapshotter="$(awk '
-        {
-            gsub(/\047/, "\"")
-            sub(/^[[:space:]]+/, "")
-            sub(/[[:space:]]+$/, "")
-        }
-        /^\[/ { section = $0 }
-        section == "[plugins.\"io.containerd.cri.v1.images\"]" && /^snapshotter =/ {
-            gsub(/"/, "", $3)
-            print $3
-            found = ($3 != "")
-        }
-        END { if (!found) exit 1 }
-    ' <<< "${effective_config}")" || fail "Could not determine the effective CRI snapshotter"
-    if [[ "${snapshotter}" != erofs ]]; then
-        echo "Skipping EROFS SELinux test: effective CRI snapshotter is ${snapshotter}."
-        exit 0
-    fi
+    require_erofs_snapshotter <<< "${effective_config}"
 }
 
 latest_nginx_image() {
