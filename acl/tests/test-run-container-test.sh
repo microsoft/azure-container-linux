@@ -181,6 +181,24 @@ assert_startup_failure() (
     echo "PASS: direct execution fails on container startup without retrying it"
 )
 
+assert_erofs_snapshotter_required() (
+    local snapshotter config
+    for snapshotter in overlayfs "erofs " erofs; do
+        config="[plugins]
+  [plugins.'io.containerd.cri.v1.images']
+    snapshotter = '${snapshotter}'"
+        STATUS=0
+        (require_erofs_snapshotter <<< "${config}") > "${OUTPUT}" 2>&1 || STATUS=$?
+        if [[ "${snapshotter}" == erofs ]]; then
+            assert_equal 0 "${STATUS}" "active IPE accepts the EROFS snapshotter"
+        else
+            assert_equal 1 "${STATUS}" "active IPE rejects the '${snapshotter}' snapshotter"
+            grep -Fq "effective CRI snapshotter is ${snapshotter}, not erofs" "${OUTPUT}"
+        fi
+    done
+    echo "PASS: active IPE fails instead of skipping on a non-EROFS snapshotter"
+)
+
 assert_pull_case "immediate success" 0 "" 0
 assert_pull_case "TLS handshake timeout recovery" 0 "ctr: net/http: TLS handshake timeout" 1 0
 assert_pull_case "TCP connection timeout recovery" 0 "ctr: dial tcp: i/o timeout: context deadline exceeded" 1 0
@@ -194,3 +212,4 @@ assert_overlayfs_failure
 assert_erofs_case 23 1 0
 assert_erofs_case 42 42 42 42
 assert_startup_failure
+assert_erofs_snapshotter_required
