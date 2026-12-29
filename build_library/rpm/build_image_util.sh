@@ -680,11 +680,11 @@ _configure_azure_checkin_rpm() {
     local unit_dir="${root_fs_dir}/usr/lib/systemd/system"
 
     # Azure fails a VM creation (OSProvisioningTimedOut) unless the guest
-    # reports "Ready" to the wire server.  On 3.0 WALinuxAgent does that;
-    # Azure Linux 4 has no walinuxagent-acl-config yet (see
-    # package_catalog.4.0.yaml).  Until it is there, the check-in unit of the
-    # afterburn package sends the report.  The unit only starts with
-    # ignition.platform.id=azure, which uki_addon.sh adds on Azure Linux 4.
+    # reports "Ready" to the wire server.  WALinuxAgent does that.  When an
+    # Azure Linux 4 image has no WALinuxAgent (see package_catalog.4.0.yaml),
+    # the check-in unit of the afterburn package sends the report.  The unit
+    # only starts with ignition.platform.id=azure, which uki_addon.sh adds on
+    # Azure Linux 4.
     if [[ "${AZL_RELEASEVER:-3.0}" == "3.0" ]]; then
         return 0
     fi
@@ -696,10 +696,16 @@ _configure_azure_checkin_rpm() {
     info "RPM mode: Statically enabling afterburn-checkin.service (via /usr .wants symlink)"
     # Only on Azure itself, like acl-selinux-toggle.service: elsewhere there
     # is no wire server and the unit would fail.
+    # Not when WALinuxAgent is in the image: once the VM has reported ready the
+    # provisioning disc is gone, and the agent could no longer read the admin
+    # user and its SSH key from it.  The agent comes with the OEM sysext, which
+    # systemd-sysext merges before sysinit.target, and this unit runs after
+    # multi-user.target, so the path is there when its conditions are checked.
     sudo mkdir -p "${unit_dir}/afterburn-checkin.service.d"
     sudo tee "${unit_dir}/afterburn-checkin.service.d/10-acl-azure-only.conf" > /dev/null <<'CHECKIN_DROPIN'
 [Unit]
 ConditionVirtualization=microsoft
+ConditionPathExists=!/usr/bin/waagent
 CHECKIN_DROPIN
     sudo mkdir -p "${unit_dir}/multi-user.target.wants"
     sudo ln -sf ../afterburn-checkin.service "${unit_dir}/multi-user.target.wants/afterburn-checkin.service"
