@@ -140,6 +140,26 @@ setup_sdk_env
 setup_gsutil
 
 fasttrack_repo_file=""
+fasttrack_repo_dir=""
+stop_sdk_on_exit=false
+
+cleanup_sdk_invocation() {
+    local status=0
+    if [[ "${stop_sdk_on_exit}" == true ]]; then
+        call_docker stop -t 0 "${name}" || status=$?
+        if [[ -n "${remove}" ]]; then
+            call_docker rm -f "${name}" || status=$?
+        fi
+    fi
+    if [[ -n "${fasttrack_repo_dir}" ]]; then
+        rm -f -- "${fasttrack_repo_dir}/fasttrack-preview.repo" \
+            "${fasttrack_repo_dir}/fasttrack-baseline-packages" || status=$?
+        rmdir -- "${fasttrack_repo_dir}" || status=$?
+    fi
+    return "${status}"
+}
+trap cleanup_sdk_invocation EXIT
+
 if [[ -n "${FASTTRACK_REPO_FILE:-}" ]]; then
     if [[ ! -f "${FASTTRACK_REPO_FILE}" ]]; then
         echo "FastTrack repo file not found: ${FASTTRACK_REPO_FILE}" >&2
@@ -150,7 +170,19 @@ if [[ -n "${FASTTRACK_REPO_FILE:-}" ]]; then
         echo "FastTrack repo file must be inside the source checkout" >&2
         exit 1
     fi
-    fasttrack_repo_file="/mnt/host/source/src/scripts/${fasttrack_relative_path}"
+    # The per-invocation path keeps approvals with the preview repo across the SDK login shell.
+    mkdir -p "__build__"
+    fasttrack_repo_dir="$(mktemp -d "__build__/fasttrack-repo.XXXXXX")"
+    cp -- "${FASTTRACK_REPO_FILE}" "${fasttrack_repo_dir}/fasttrack-preview.repo"
+    chmod 0644 "${fasttrack_repo_dir}/fasttrack-preview.repo"
+    if [[ -n "${FASTTRACK_BASELINE_PACKAGES:-}" ]]; then
+        printf '%s\n' "${FASTTRACK_BASELINE_PACKAGES}" > "${fasttrack_repo_dir}/fasttrack-baseline-packages"
+        chmod 0644 "${fasttrack_repo_dir}/fasttrack-baseline-packages"
+    fi
+    fasttrack_repo_file="/mnt/host/source/src/scripts/${fasttrack_repo_dir}/fasttrack-preview.repo"
+elif [[ -n "${FASTTRACK_BASELINE_PACKAGES:-}" ]]; then
+    echo "FASTTRACK_BASELINE_PACKAGES requires FASTTRACK_REPO_FILE" >&2
+    exit 1
 fi
 
 mkdir -p "__build__/images"
@@ -199,6 +231,7 @@ if [[ -z ${stat} ]] ; then
         -e PACKAGE_SOURCE_MODE="${PACKAGE_SOURCE_MODE:-}"
         -e PACKAGE_SNAPSHOT_TIME="${PACKAGE_SNAPSHOT_TIME:-}"
         -e FASTTRACK_REPO_FILE="${fasttrack_repo_file}"
+        -e FASTTRACK_BASELINE_PACKAGES="${FASTTRACK_BASELINE_PACKAGES:-}"
         -e PACKAGE_OPERATION="${PACKAGE_OPERATION}"
         -e BOOTLOADER_MODE="${BOOTLOADER_MODE:-uki}"
         -e RPM_STAGING_DIR="/mnt/host/source/src/scripts/__build__/rpm-staging"
@@ -220,12 +253,7 @@ fi
 
 if [[ ${stat} != "Up" ]] ; then
     yell "Starting stopped container '$name'"
-    if [[ -n ${remove} ]]; then
-      remove_command="call_docker rm -f ${name@Q}"
-    else
-      remove_command=":"
-    fi
-    trap "call_docker stop -t 0 ${name@Q} ; ${remove_command}" EXIT
+    stop_sdk_on_exit=true
     call_docker start "${name}"
 fi
 
@@ -237,6 +265,7 @@ call_docker exec "${tty[@]}" -i \
     -e INJECT_DOCKER_SYSEXT="${INJECT_DOCKER_SYSEXT:-false}" \
     -e PACKAGE_SNAPSHOT_TIME="${PACKAGE_SNAPSHOT_TIME:-}" \
     -e FASTTRACK_REPO_FILE="${fasttrack_repo_file}" \
+    -e FASTTRACK_BASELINE_PACKAGES="${FASTTRACK_BASELINE_PACKAGES:-}" \
     -e PACKAGE_OPERATION="${PACKAGE_OPERATION}" \
     -e ACL_IPE_MODE="${ACL_IPE_MODE}" \
     -e ACL_IPE_SIGNING_MODE="${ACL_IPE_SIGNING_MODE}" \
