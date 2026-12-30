@@ -4,3 +4,71 @@
 # Source RPM package management modules
 source "${BUILD_LIBRARY_DIR}/rpm/package_catalog.sh" || exit 1
 source "${BUILD_LIBRARY_DIR}/rpm/rpm_install.sh" || exit 1
+
+validate_sysext_base_packages_rpm() {
+    local root_fs_dir="$1" base_packages_file="$2"
+    local current_packages missing_packages
+    current_packages=$(rpm_query_packages "${root_fs_dir}") || return 1
+    missing_packages=$(comm -23 "${base_packages_file}" <(printf '%s\n' "${current_packages}")) || return 1
+    if [[ -n "${missing_packages}" ]]; then
+        error "Sysext installation/removal changed protected base packages:"
+        error "${missing_packages}"
+        return 1
+    fi
+}
+
+report_and_remove_sysext_packages_rpm() {
+    local root_fs_dir="$1" name="$2" base_packages_file="$3"
+    case "${name}" in
+        containerd|oem-azure) ;;
+        *) return 0 ;;
+    esac
+
+    local operation="${PACKAGE_OPERATION:-report-and-remove}"
+    local output_dir="${BUILD_DIR}/${name}_package-reports"
+    case "${operation}" in
+        report-and-remove|report-only|disabled) ;;
+        *) error "Invalid PACKAGE_OPERATION: ${operation}"; return 1 ;;
+    esac
+    # A reused build directory must not publish reports from an earlier mode.
+    rm -rf -- "${output_dir}" || return 1
+    [[ "${operation}" != disabled ]] || return 0
+
+    [[ -s "${base_packages_file}" ]] || {
+        error "Missing pre-install RPM inventory for ${name}"
+        return 1
+    }
+    validate_sysext_base_packages_rpm "${root_fs_dir}" "${base_packages_file}" || return 1
+    python3 -B "${BUILD_LIBRARY_DIR}/rpm/report_image_packages.py" \
+        --build-hook --root-dir "${root_fs_dir}" \
+        --sysext-base-packages-file "${base_packages_file}" \
+        --package-decisions-file "${SCRIPT_ROOT}/acl/package-decisions-sysext-${name}.toml" \
+        --work-dir "${BUILD_DIR}/.sysext-package-report-work" \
+        --output-dir "${output_dir}" || return 1
+    chmod 0755 "${output_dir}" || return 1
+    chmod 0644 "${output_dir}"/* || return 1
+    if [[ -n "${SUDO_UID:-}" && -n "${SUDO_GID:-}" ]]; then
+        chown -R "${SUDO_UID}:${SUDO_GID}" "${output_dir}" || return 1
+    fi
+    [[ "${operation}" != report-only ]] || return 0
+
+    local -a packages_to_remove=()
+    mapfile -t packages_to_remove < "${output_dir}/packages-selected-for-removal.txt" || return 1
+    if [[ ${#packages_to_remove[@]} -gt 0 ]]; then
+        info "Removing selected ${name} packages: ${packages_to_remove[*]}"
+        rpm --root="${root_fs_dir}" --dbpath=/var/lib/rpm -e "${packages_to_remove[@]}" || return 1
+    fi
+    validate_sysext_base_packages_rpm "${root_fs_dir}" "${base_packages_file}"
+}
+
+validate_sysext_whiteouts_rpm() {
+    local root_fs_dir="$1" name="$2" whiteouts
+    [[ -d "${BUILD_DIR}/${name}_package-reports" && -d "${root_fs_dir}/usr" ]] || return 0
+    # Overlay deletion markers must never hide host files in a shipped sysext.
+    whiteouts=$(find "${root_fs_dir}/usr" -xdev -type c -print) || return 1
+    if [[ -n "${whiteouts}" ]]; then
+        error "Sysext ${name} contains host-masking whiteouts/device nodes:"
+        error "${whiteouts}"
+        return 1
+    fi
+}

@@ -114,3 +114,52 @@ PACKAGE_OPERATION=report-only ./acl/build_rpm_image.sh --rebuild
 This command builds an image. Use the standalone reporter above to analyze an existing image without rebuilding it. `PACKAGE_OPERATION` does not change the reporter scripts's behavior when run by itself.
 
 The integration is implemented by [`report_and_remove_image_packages_rpm`](../../build_library/rpm/build_image_util.sh) and called from [`create_prod_image`](../../build_library/prod_image_util.sh). See the [build guide](BUILD_RPM_IMAGE_README.md#phase-3-build-the-image) for the complete image-build workflow.
+
+## Azure system-extension policies
+
+RPM builds also apply separate policies to the two extensions shipped in the
+standard Azure image:
+
+- [`package-decisions-sysext-containerd.toml`](../package-decisions-sysext-containerd.toml)
+  records the container runtime's retained packages.
+- [`package-decisions-sysext-oem-azure.toml`](../package-decisions-sysext-oem-azure.toml)
+  removes `bc`, `bison`, `flex`, `make`, and their removable `m4`, `gettext`, and
+  `libgomp` dependencies. Python, including `python3-setuptools`, and the Azure
+  guest-service/storage interfaces remain.
+
+These are not image-wide denylists. For example, OEM Python requires `gdbm`, even
+though the base policy removes it from the common OS. Other extensions retain
+their existing behavior and do not use these policies.
+
+`build_sysext` records the base RPM inventory before installing extension
+packages. After installation, while the combined overlay is mounted, the reporter
+checks the complete base-plus-extension dependency graph. Only extension-added
+packages are eligible for removal or included in report rows and size totals.
+Policy entries inherited from the base are explicitly protected and ignored for
+extension removal, including when a `report-only` base still contains those
+packages. Missing or replaced base RPM identities fail the build, as do
+host-masking overlay deletion markers under `/usr`.
+
+The same `PACKAGE_OPERATION` setting applies to the base and these extensions:
+`report-and-remove` checks and removes, `report-only` checks without removing,
+and `disabled` skips policy reporting/removal. Existing extension filesystem
+manglers still run in every mode.
+
+Each extension emits the four standard report files in
+`<name>_package-reports/` beside its `.raw` build artifact. The provenance records
+the protected base names and the base-inventory digest; the raw working inventory
+retains the combined dependency graph. Reports describe packages before removal.
+Final package lists, embedded manifests and SBOMs are produced after removal and
+the existing filesystem manglers. Whether these additional report directories
+are uploaded depends on the consuming pipeline's artifact collection.
+
+For manual mounted-root analysis, add
+`--sysext-base-packages-file /path/to/pre-install-packages.txt` to the reporter
+command and use only the relevant extension policy. The file must contain the
+sorted pre-install `rpm_query_packages` output (one NEVRA per line); use the
+matching base and extension versions. A finished `.raw` alone is insufficient:
+it lacks the combined RPM database and base filesystem required by this mode.
+
+Dependency validation does not establish runtime compatibility. Changes to
+these policies require Azure provisioning, guest-agent/VM-extension, time-sync,
+reboot, and container-runtime validation on AMD64 and ARM64 before release.

@@ -61,6 +61,8 @@ RUN cp /etc/dnf/libdnf5-plugins/repo_snapshot.conf /tmp/repo_snapshot.conf.orig 
 RUN /usr/bin/python3 /mnt/host/source/src/scripts/sdk_lib/test_snapshot_packages.py
 RUN bash /mnt/host/source/src/scripts/build_library/rpm/tests/test_bootloader_snapshot.sh
 RUN bash /mnt/host/source/src/scripts/build_library/rpm/tests/test_pmc_staleness.sh
+RUN python3 /mnt/host/source/src/scripts/build_library/rpm/tests/test_report_sysext_packages.py && \
+    bash /mnt/host/source/src/scripts/build_library/rpm/tests/test_sysext_package_policy.sh
 
 # Remove problematic compatibility alias that references missing builddep plugin
 RUN sudo rm -f /usr/share/dnf5/aliases.d/compatibility-plugins.conf
