@@ -55,6 +55,10 @@ packages:
   dev-python/urllib3:
     - python3-urllib3
     - python3-setuptools
+  # was: bind, bind-utils.  Only the DNS tools: on 3.0 the package policy
+  # (acl/package-decisions-base.toml) removes the bind server.
+  net-dns/bind: bind-utils
+  net-dns/bind-tools: bind-utils
   # was: iptables
   net-firewall/iptables: iptables-nft
   # was: rpcsvc-proto
