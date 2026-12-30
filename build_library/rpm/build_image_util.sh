@@ -858,6 +858,15 @@ d /var/lib/nfs/v4recovery 0755 root root -
 d /var/lib/nfs/v4root 0755 root root -
 d /var/lib/nfs/rpc_pipefs 0755 root root -
 EOF
+    if [[ "${AZL_RELEASEVER:-3.0}" != "3.0" ]]; then
+        # rpc.statd of Azure Linux 4 keeps its state in /var/lib/nfs/statd
+        # and runs as the owner of that directory.
+        cat <<'EOF' | sudo tee -a "${root_fs_dir}/usr/lib/tmpfiles.d/nfs-utils.conf" > /dev/null
+d /var/lib/nfs/statd 0700 rpcuser rpcuser -
+d /var/lib/nfs/statd/sm 0700 rpcuser rpcuser -
+d /var/lib/nfs/statd/sm.bak 0700 rpcuser rpcuser -
+EOF
+    fi
 }
 
 # ── Generate hwdb.bin in /usr/lib/udev during image build ───────────────────────────────
