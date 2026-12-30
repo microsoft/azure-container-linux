@@ -1355,12 +1355,21 @@ EOF
 ; AKS fixes
 (allow unconfined_domain_type domain (io_uring (override_creds sqpoll cmd)))
 EOF
-    # Some hotfix statements reference SELinux types or attributes that only
+    # Statements that only one release needs are kept apart, in
+    # selinux-hotfix.<releasever>.cil, and appended to the common ones above.
+    local policy_hotfix_overlay="${BUILD_LIBRARY_DIR}/rpm/additional_files/selinux-hotfix.${AZL_RELEASEVER}.cil"
+    local policy_hotfix_common_lines
+    policy_hotfix_common_lines=$(sudo sed -n '$=' "${root_fs_dir}/${policy_hotfix}")
+    if [[ -f "${policy_hotfix_overlay}" ]]; then
+        sudo tee -a "${root_fs_dir}/${policy_hotfix}" > /dev/null < "${policy_hotfix_overlay}"
+    fi
+    # Some common statements reference SELinux types or attributes that only
     # exist in a subset of the supported Azure Linux releases (for example
     # container_engine_system_domain, which Azure Linux 4.0's container-selinux
-    # does not define).  Rather than forking the hotfix per release, install it
-    # and comment out any statement semodule reports as unresolvable, warning
-    # loudly for each one.
+    # does not define).  Rather than forking them per release, install the
+    # hotfix and comment out any common statement semodule reports as
+    # unresolvable, warning loudly for each one.  A failing statement of the
+    # release's own file stops the build.
     local _attempt _semodule_out _bad_line
     for _attempt in $(seq 1 64); do
         if _semodule_out=$(sudo chroot "${root_fs_dir}" \
@@ -1372,6 +1381,11 @@ EOF
         if [[ -z "${_bad_line}" ]]; then
             echo "${_semodule_out}" >&2
             die "RPM mode: failed to install the SELinux policy hotfix"
+        fi
+        if (( _bad_line > policy_hotfix_common_lines )); then
+            echo "${_semodule_out}" >&2
+            die "RPM mode: failing SELinux statement in ${policy_hotfix_overlay##*/}: $(
+                sudo sed -n "${_bad_line}p" "${root_fs_dir}/${policy_hotfix}")"
         fi
         warn "RPM mode: dropping unresolvable SELinux hotfix statement: $(
             sudo sed -n "${_bad_line}p" "${root_fs_dir}/${policy_hotfix}")"
@@ -1486,6 +1500,16 @@ EOF
     sudo tee "${root_fs_dir}/etc/selinux/targeted/seusers" > /dev/null << EOF
 __default__:system_u:s0
 EOF
+
+    # Keep sshd's pre-authentication child in kernel_t, as on Azure Linux 3.0,
+    # whose policy has neither this file nor its type, sshd_net_t.  The policy
+    # lets only sshd's own domains switch to sshd_net_t, not kernel_t.
+    local openssh_contexts="${root_fs_dir}/etc/selinux/targeted/contexts/openssh_contexts"
+    if sudo test -f "${openssh_contexts}"; then
+        sudo tee "${openssh_contexts}" > /dev/null << EOF
+privsep_preauth=kernel_t
+EOF
+    fi
 
     info "RPM mode: Setting SELinux to enforcing"
     sudo sed -r -i -e '/^SELINUX=/s/permissive/enforcing/' "${root_fs_dir}/etc/selinux/config"

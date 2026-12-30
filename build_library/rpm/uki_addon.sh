@@ -120,8 +120,6 @@ fi
 # - ignition.platform.id: the stock afterburn that 4.0 ships as coreos-metadata
 #   reads only this key, so flatcar-metadata-hostname.service fails in the
 #   initrd without it.  The names follow bootengine's ignition-setup-pre.sh.
-# - enforcing=0: with the 4.0 SELinux policy PID 1 freezes right after
-#   switch-root ("Failed to allocate manager object: Permission denied").
 # - systemd.firstboot=off: systemd 258's first boot wizard waits for a key
 #   press on the console, so sysinit.target is never reached.
 if [[ "${AZL_RELEASEVER:-3.0}" != "3.0" ]]; then
@@ -131,7 +129,7 @@ if [[ "${AZL_RELEASEVER:-3.0}" != "3.0" ]]; then
         pxe) platform_id="metal" ;;
         *)   platform_id="${oem_id}" ;;
     esac
-    addon_cmdline+=" ignition.platform.id=${platform_id} enforcing=0 systemd.firstboot=off"
+    addon_cmdline+=" ignition.platform.id=${platform_id} systemd.firstboot=off"
 fi
 
 info "UKI addon: oem_id=${oem_id}  arch=${ARCH}"
