@@ -284,7 +284,8 @@ _dracut_patch_bootengine_modules() {
 
 # Install new initramfs assets that dracut will pick up.
 # Creates the sysroot-oem dracut module, flatcar-tmpfiles stub, tmpfiles.d configs,
-# and systemd drop-ins for verity device timing. Must run BEFORE dracut execution.
+# systemd drop-ins for verity device timing, and the overlay module option.
+# Must run BEFORE dracut execution.
 #
 # Arguments:
 #   $1 - root_fs_dir: path to the mounted root filesystem
@@ -480,6 +481,18 @@ EOF
 # Decrypt ROOT before initramfs waits for it.
 Before=initrd-root-device.target
 EOF
+
+    # Ignition writes the files of version 1 configs straight into the upper
+    # directory of the mounted /etc overlay.  With xino on (the Azure Linux 4
+    # kernel's default; 3.0: off) a listing of /etc is enough for the overlay
+    # to miss such a file.  dracut copies this option into the initrd.
+    if [[ "${AZL_RELEASEVER:-3.0}" != "3.0" ]]; then
+        info "RPM mode: Setting the overlay module option xino_auto=N"
+        sudo mkdir -p "${root_fs_dir}/usr/lib/modprobe.d"
+        cat <<'EOF' | sudo tee "${root_fs_dir}/usr/lib/modprobe.d/acl-overlay.conf" > /dev/null
+options overlay xino_auto=N
+EOF
+    fi
 }
 
 # Install the dracut modules of dracut-network before dracut runs.
