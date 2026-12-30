@@ -1,13 +1,13 @@
 %global debug_package %{nil}
 %define upstream_name containerd
-%define pmc_base_version 2.3.8
-%define pmc_base_release 2
-%define commit_hash 016b29729935b9c36a2c20a88ec3a648f8550e2f
+%define pmc_base_version 2.3.9
+%define pmc_base_release 1
+%define commit_hash 8a49e16a35e363c2e9887bbaa8a6f8916e4923ef
 
 Summary: Industry-standard container runtime
 Name: %{upstream_name}2
-Version: 2.3.8
-Release: 6%{?dist}
+Version: 2.3.9
+Release: 2%{?dist}
 License: ASL 2.0
 Group: Tools/Container
 URL: https://www.containerd.io
@@ -108,6 +108,10 @@ fi
 %dir /opt/containerd/lib
 
 %changelog
+* Wed Dec 30 2026 Dallas Delaney <dadelan@microsoft.com> - 2.3.9-2
+- Rebase on FastTrack 2.3.9-1 for CVE-2026-53490, CVE-2026-156993 and CVE-2026-156994.
+- Retain the CVE-2026-97044 and CVE-2026-97047 backports and ACL EROFS and SELinux patches.
+
 * Mon Dec 28 2026 Sean Dougherty <sdougherty@microsoft.com> - 2.3.8-6
 - Give explicit SELinux mount labels precedence over snapshotter defaults.
 - Isolate EROFS dm-verity devices by SELinux mount label.
