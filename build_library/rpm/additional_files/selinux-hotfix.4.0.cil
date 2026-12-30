@@ -133,3 +133,9 @@
 (typetransition kernel_t container_var_lib_t process spc_t)
 (allow kernel_t spc_t (process (transition)))
 (allow kernel_t spc_t (process2 (nnp_transition nosuid_transition)))
+
+;
+; The 3.0 boolean container_use_nfs, with its 3.0 rules for container domains.
+;
+(boolean container_use_nfs false)
+(booleanif container_use_nfs (true (allow container_domain nfs_t (dir (add_name create getattr ioctl link lock open read remove_name rename reparent rmdir search setattr unlink watch write))) (allow container_domain nfs_t (file (append create execute execute_no_trans getattr ioctl link lock map open read rename setattr unlink watch write))) (allow container_domain nfs_t (lnk_file (getattr read))) (allow container_domain nfs_t (sock_file (append create getattr ioctl link lock open read rename setattr unlink write)))))
