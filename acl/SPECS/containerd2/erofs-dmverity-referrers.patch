@@ -4,9 +4,13 @@ Source: https://github.com/dallasd1/containerd
 Base: a20fdb6fc512bfc3ff1ec29f3d41ba1371ffe932
 Tip: d002b4b6a9e55c9216f0063e424aba3952c9bef9
 
-Production diff from Base to Tip, plus five existing EROFS test call-site
-updates for the changed mount helper signatures. Apply after the shared
-Azure Linux patches.
+Based on the production diff from Base to Tip, including the five EROFS
+test call-site updates for the changed mount helper signatures.
+
+Rebased on containerd v2.3.9 after the shared Azure Linux patches.
+Keep the upstream reference limits and batched fetch order while unpacking
+each distinct signed chain. Append the dm-verity option after sync_fs
+and preserve the CRI and transfer destination policies.
 
 diff --git a/client/container_opts.go b/client/container_opts.go
 index 79b03da2dc525ca55fee81df57fa2444bfb67215..61b8e5a0a7025c799f2ced63f1d654bac4c68bc1 100644
@@ -270,7 +274,7 @@ index 568d993a03cadfcc29a5cbe87aef28980294309c..322fadc2a59d34af07a3e76aee2424dd
 +	PullHandlerWrapper func(context.Context, remotes.Fetcher, content.Store, bool, []unpack.Platform) (func(images.Handler) images.Handler, func(context.Context) error, error)
  }
 diff --git a/core/unpack/unpacker.go b/core/unpack/unpacker.go
-index c3ef0331aadb1c6872284c56e5eada2405758fd2..73fe52177102e471bd5c15b331cb8d463a3cc9b9 100644
+index 618c57bfd212f472870676794ed2daaa9d4cf54e..a03f9681509ac3b0e6d2c419ef8f0880b161da9c 100644
 --- a/core/unpack/unpacker.go
 +++ b/core/unpack/unpacker.go
 @@ -23,8 +23,10 @@ import (
@@ -284,7 +288,7 @@ index c3ef0331aadb1c6872284c56e5eada2405758fd2..73fe52177102e471bd5c15b331cb8d46
  	"sync"
  	"sync/atomic"
  	"time"
-@@ -84,6 +86,11 @@ type Platform struct {
+@@ -86,6 +88,11 @@ type Platform struct {
  	Applier   diff.Applier
  	ApplyOpts []diff.ApplyOpt
  
@@ -296,7 +300,18 @@ index c3ef0331aadb1c6872284c56e5eada2405758fd2..73fe52177102e471bd5c15b331cb8d46
  	// ConfigType is the supported config type to be considered for unpacking
  	// Defaults to OCI image config
  	ConfigType string
-@@ -203,10 +210,11 @@ func (u *Unpacker) Unpack(h images.Handler) images.Handler {
+@@ -199,6 +206,10 @@ func NewUnpacker(ctx context.Context, cs content.Store, opts ...UnpackerOpt) (*U
+ // during the unpack process. When an image config is encountered, the unpack
+ // process will be started in a goroutine.
+ func (u *Unpacker) Unpack(h images.Handler) images.Handler {
++	type configUnpacks struct {
++		identities map[string]struct{}
++		first      []ocispec.Descriptor
++	}
+ 	var (
+ 		lock sync.Mutex
+ 		// Maps a config's digest to the layer descriptors of each manifest
+@@ -208,10 +219,9 @@ func (u *Unpacker) Unpack(h images.Handler) images.Handler {
  		// and so identical configs), which is why one digest can hold the
  		// layers of several manifests.
  		queuedLayers = map[digest.Digest][][]ocispec.Descriptor{}
@@ -304,15 +319,13 @@ index c3ef0331aadb1c6872284c56e5eada2405758fd2..73fe52177102e471bd5c15b331cb8d46
 -		// Once these layers are queued for fetch, the value is set to nil. The key
 -		// remains to prevent scheduling another unpack.
 -		unpackedLayers = map[digest.Digest][]ocispec.Descriptor{}
-+		// Maps a config's digest to the first manifest layers scheduled for each
-+		// unpack identity. Once those layers are also queued for fetch, the value
-+		// is set to nil to preserve ordinary same-identity dedup while ensuring at
-+		// least one set of blobs reaches the content store if unpack hits cache.
-+		unpackedLayers = map[digest.Digest]map[string][]ocispec.Descriptor{}
- 	)
- 
- 	var layerTypes map[string]bool
-@@ -277,34 +285,82 @@ func (u *Unpacker) Unpack(h images.Handler) images.Handler {
++		// A config may select multiple signed chains. Remember each identity
++		// but only retain the first manifest's layers until the config is shared.
++		unpackedLayers = map[digest.Digest]configUnpacks{}
+ 		// Counts every reference the handler sees, queued layers included,
+ 		// against the reference cap. Dispatch does not see the queued layers.
+ 		referenceCount atomic.Int64
+@@ -304,36 +314,76 @@ func (u *Unpacker) Unpack(h images.Handler) images.Handler {
  			lock.Lock()
  			queued := queuedLayers[desc.Digest]
  			delete(queuedLayers, desc.Digest)
@@ -327,98 +340,94 @@ index c3ef0331aadb1c6872284c56e5eada2405758fd2..73fe52177102e471bd5c15b331cb8d46
 -				first, queued = queued[0], queued[1:]
 -				unpacked = first
 -				unpackedLayers[desc.Digest] = first
-+			lock.Unlock()
-+
-+			var (
-+				identities []string
-+				prepared   [][]snapshots.LayerPreparation
-+				toUnpack   []int
-+				toFetch    [][]ocispec.Descriptor
-+			)
-+
-+			if len(queued) > 0 {
-+				cfg, err := u.readUnpackConfig(ctx, desc)
-+				if err != nil {
-+					u.eg.Go(func() error { return err })
-+					return children, nil
-+				}
-+				unpack := u.selectPlatform(desc, cfg)
-+				identities = make([]string, len(queued))
-+				prepared = make([][]snapshots.LayerPreparation, len(queued))
-+				// Ordinary images retain config-based dedup. Only a layer
-+				// policy can select different chains for the same config.
-+				if unpack != nil && unpack.PrepareLayer != nil {
-+					for i, layers := range queued {
-+						_, preparations, err := u.prepareLayers(ctx, unpack, layers, cfg.RootFS.DiffIDs)
-+						if err != nil {
-+							u.eg.Go(func() error { return err })
-+							return children, nil
-+						}
-+						prepared[i] = preparations
-+						identities[i] = layerPreparationIdentity(preparations)
-+					}
-+				}
- 			}
+-			}
 -			// Unpack may skip fetching layers whose snapshots already exist.
 -			// If another manifest shares this config, explicitly fetch the first
 -			// manifest's layers too so every manifest's blobs reach the content
 -			// store. For a config used by only one manifest, leave fetching to
--			// unpack.
+-			// unpack. The unpacked manifest's layers go first. When unpack
+-			// fetches them itself, it shares this limiter and waits for each.
 -			if len(queued) > 0 && len(unpacked) > 0 {
--				queued = append(queued, unpacked)
+-				queued = slices.Insert(queued, 0, unpacked)
 -				unpackedLayers[desc.Digest] = nil
++			lock.Unlock()
++			if len(queued) == 0 {
++				return children, nil
++			}
 +
-+			if len(queued) > 0 {
-+				lock.Lock()
-+				byIdentity, ok := unpackedLayers[desc.Digest]
-+				if !ok {
-+					byIdentity = make(map[string][]ocispec.Descriptor)
-+					unpackedLayers[desc.Digest] = byIdentity
-+				}
++			cfg, err := u.readUnpackConfig(ctx, desc)
++			if err != nil {
++				u.eg.Go(func() error { return err })
++				return children, nil
++			}
++			unpack := u.selectPlatform(desc, cfg)
++			identities := make([]string, len(queued))
++			prepared := make([][]snapshots.LayerPreparation, len(queued))
++			// Ordinary images retain config-based dedup. Only a layer
++			// policy can select different chains for the same config.
++			if unpack != nil && unpack.PrepareLayer != nil {
 +				for i, layers := range queued {
-+					id := identities[i]
-+					unpacked, ok := byIdentity[id]
-+					if !ok {
-+						toUnpack = append(toUnpack, i)
-+						if len(byIdentity) == 0 {
-+							byIdentity[id] = layers
-+						} else {
-+							// A second manifest needs every set of blobs,
-+							// even when distinct chains both hit cache.
-+							toFetch = append(toFetch, layers)
-+							for priorID, prior := range byIdentity {
-+								if len(prior) > 0 {
-+									toFetch = append(toFetch, prior)
-+									byIdentity[priorID] = nil
-+								}
-+							}
-+							byIdentity[id] = nil
-+						}
-+						continue
++					_, preparations, err := u.prepareLayers(ctx, unpack, layers, cfg.RootFS.DiffIDs)
++					if err != nil {
++						u.eg.Go(func() error { return err })
++						return children, nil
 +					}
-+					toFetch = append(toFetch, layers)
-+					if len(unpacked) > 0 {
-+						toFetch = append(toFetch, unpacked)
-+						byIdentity[id] = nil
-+					}
++					prepared[i] = preparations
++					identities[i] = layerPreparationIdentity(preparations)
 +				}
-+				lock.Unlock()
++			}
++
++			var toUnpack []int
++			var toFetch, fetchOnly [][]ocispec.Descriptor
++			lock.Lock()
++			state, seen := unpackedLayers[desc.Digest]
++			if !seen {
++				state.identities = make(map[string]struct{})
++				// A lone manifest can skip fetching on a snapshot cache hit.
++				if len(queued) == 1 {
++					state.first = queued[0]
++				}
++			} else if state.first != nil {
++				toFetch = append(toFetch, state.first)
++				state.first = nil
++			}
++			for i, id := range identities {
++				if _, ok := state.identities[id]; ok {
++					fetchOnly = append(fetchOnly, queued[i])
++					continue
++				}
++				state.identities[id] = struct{}{}
++				toUnpack = append(toUnpack, i)
++				if state.first == nil {
++					toFetch = append(toFetch, queued[i])
++				}
  			}
--			lock.Unlock()
++			unpackedLayers[desc.Digest] = state
+ 			lock.Unlock()
 -			if len(first) > 0 {
 +
-+			for _, i := range toUnpack {
++			if len(toUnpack) > 0 {
  				u.eg.Go(func() error {
 -					return u.unpack(h, desc, first)
-+					return u.unpack(h, desc, queued[i], prepared[i])
++					for _, i := range toUnpack {
++						if err := u.unpack(h, desc, queued[i], prepared[i]); err != nil {
++							return err
++						}
++					}
++					return nil
  				})
  			}
--			for _, layers := range queued {
-+			for _, layers := range toFetch {
+-			if len(queued) > 0 {
+-				layers := slices.Concat(queued...)
++			// Fetch shared blobs in one batch. Unpack waits on the same
++			// limiter, so fetch the layers it needs before the other variants.
++			toFetch = append(toFetch, fetchOnly...)
++			if len(toFetch) > 0 {
++				layers := slices.Concat(toFetch...)
  				u.eg.Go(func() error {
  					return u.fetch(u.ctx, h, layers, nil)
  				})
-@@ -348,7 +404,7 @@ type unpackStatus struct {
+@@ -377,7 +427,7 @@ type unpackStatus struct {
  // snapshotters from incorrectly chowning the extracted layer to the supplied
  // mapped host uid/gid.
  func layerSnapshotLabels(annotations map[string]string) map[string]string {
@@ -427,7 +436,7 @@ index c3ef0331aadb1c6872284c56e5eada2405758fd2..73fe52177102e471bd5c15b331cb8d46
  	if labels == nil {
  		labels = make(map[string]string)
  	}
-@@ -357,54 +413,124 @@ func layerSnapshotLabels(annotations map[string]string) map[string]string {
+@@ -386,54 +436,124 @@ func layerSnapshotLabels(annotations map[string]string) map[string]string {
  	return labels
  }
  
@@ -445,23 +454,23 @@ index c3ef0331aadb1c6872284c56e5eada2405758fd2..73fe52177102e471bd5c15b331cb8d46
  	p, err := content.ReadBlob(ctx, u.content, config)
  	if err != nil {
 -		return err
-+		return unpackConfig{}, err
- 	}
+-	}
 -
 -	var i unpackConfig
 -	if err := json.Unmarshal(p, &i); err != nil {
 -		return fmt.Errorf("unmarshal image config: %w", err)
++		return unpackConfig{}, err
+ 	}
+-
+-	diffIDs := i.RootFS.DiffIDs
+-	if len(layers) != len(diffIDs) {
+-		return fmt.Errorf("number of layers and diffIDs don't match: %d != %d", len(layers), len(diffIDs))
 +	if err := json.Unmarshal(p, &cfg); err != nil {
 +		return unpackConfig{}, fmt.Errorf("unmarshal image config: %w", err)
  	}
 +	return cfg, nil
 +}
  
--	diffIDs := i.RootFS.DiffIDs
--	if len(layers) != len(diffIDs) {
--		return fmt.Errorf("number of layers and diffIDs don't match: %d != %d", len(layers), len(diffIDs))
--	}
--
 -	// TODO: Support multiple unpacks rather than just first match
 -	var unpack *Platform
 -
@@ -520,8 +529,8 @@ index c3ef0331aadb1c6872284c56e5eada2405758fd2..73fe52177102e471bd5c15b331cb8d46
 +			}
  		}
 +		preparations[i] = selected
- 	}
- 
++	}
++
 +	return chainIDs, preparations, nil
 +}
 +
@@ -536,7 +545,7 @@ index c3ef0331aadb1c6872284c56e5eada2405758fd2..73fe52177102e471bd5c15b331cb8d46
 +		b.WriteString(top.GCQualifier)
 +		b.WriteByte(0)
 +		b.WriteString(top.GCContent.String())
-+	}
+ 	}
 +	return b.String()
 +}
 +
@@ -557,7 +566,7 @@ index c3ef0331aadb1c6872284c56e5eada2405758fd2..73fe52177102e471bd5c15b331cb8d46
 +
 +	// TODO: Support multiple unpacks rather than just first match
 +	unpack := u.selectPlatform(config, cfg)
-+
+ 
  	if unpack == nil {
 +		imgPlatform := platforms.Normalize(cfg.Platform)
  		log.G(ctx).WithField("image", config.Digest).WithField("platform", platforms.Format(imgPlatform)).Debugf("unpacker does not support platform, only fetching layers")
@@ -579,7 +588,7 @@ index c3ef0331aadb1c6872284c56e5eada2405758fd2..73fe52177102e471bd5c15b331cb8d46
  
  	var (
  		sn = unpack.Snapshotter
-@@ -423,11 +549,6 @@ func (u *Unpacker) unpack(
+@@ -452,11 +572,6 @@ func (u *Unpacker) unpack(
  	ctx, cancel := context.WithCancel(ctx)
  	defer cancel()
  
@@ -591,7 +600,7 @@ index c3ef0331aadb1c6872284c56e5eada2405758fd2..73fe52177102e471bd5c15b331cb8d46
  	topHalf := func(i int, desc ocispec.Descriptor, span *tracing.Span, startAt time.Time) (<-chan *unpackStatus, error) {
  		var (
  			err     error
-@@ -435,11 +556,12 @@ func (u *Unpacker) unpack(
+@@ -464,11 +579,12 @@ func (u *Unpacker) unpack(
  			chainID string
  		)
  		if i > 0 && !parallel {
@@ -606,7 +615,7 @@ index c3ef0331aadb1c6872284c56e5eada2405758fd2..73fe52177102e471bd5c15b331cb8d46
  		if err != nil {
  			return nil, err
  		}
-@@ -451,11 +573,13 @@ func (u *Unpacker) unpack(
+@@ -480,11 +596,13 @@ func (u *Unpacker) unpack(
  
  		// inherits a filtered set of annotations which are provided as snapshot labels
  		snapshotLabels := layerSnapshotLabels(desc.Annotations)
@@ -622,7 +631,7 @@ index c3ef0331aadb1c6872284c56e5eada2405758fd2..73fe52177102e471bd5c15b331cb8d46
  
  		var (
  			key    string
-@@ -465,17 +589,22 @@ func (u *Unpacker) unpack(
+@@ -494,17 +612,22 @@ func (u *Unpacker) unpack(
  
  		for try := 1; try <= 3; try++ {
  			// Prepare snapshot with from parent, label as root
@@ -649,7 +658,7 @@ index c3ef0331aadb1c6872284c56e5eada2405758fd2..73fe52177102e471bd5c15b331cb8d46
  						log.G(ctx).Debugf("snapshot %s with chainID %s already exists skip fetch blob %q ", snInfo.Name, chainID, desc.Digest)
  						// no need to handle, snapshot now found with chain id
  						return nil, nil
-@@ -542,12 +671,21 @@ func (u *Unpacker) unpack(
+@@ -571,12 +694,21 @@ func (u *Unpacker) unpack(
  					}
  
  					if i > 0 && parallel {
@@ -673,7 +682,7 @@ index c3ef0331aadb1c6872284c56e5eada2405758fd2..73fe52177102e471bd5c15b331cb8d46
  							return nil
  						}
  						return fmt.Errorf("failed to commit snapshot %s: %w", key, err)
-@@ -637,7 +775,10 @@ func (u *Unpacker) unpack(
+@@ -666,7 +798,10 @@ func (u *Unpacker) unpack(
  		return err
  	}
  
@@ -685,7 +694,7 @@ index c3ef0331aadb1c6872284c56e5eada2405758fd2..73fe52177102e471bd5c15b331cb8d46
  
  	for i, desc := range layers {
  		_, layerSpan := tracing.StartSpan(ctx, tracing.Name(unpackSpanPrefix, "unpackLayer"))
-@@ -650,6 +791,10 @@ func (u *Unpacker) unpack(
+@@ -679,6 +814,10 @@ func (u *Unpacker) unpack(
  		statusCh, err := topHalf(i, desc, layerSpan, unpackLayerStart)
  		if err != nil {
  			if parallel {
@@ -696,7 +705,7 @@ index c3ef0331aadb1c6872284c56e5eada2405758fd2..73fe52177102e471bd5c15b331cb8d46
  				break
  			} else {
  				layerSpan.SetStatus(err)
-@@ -673,7 +818,6 @@ func (u *Unpacker) unpack(
+@@ -702,7 +841,6 @@ func (u *Unpacker) unpack(
  
  	// In parallel mode, snapshots still need to be committed and rebased sequentially
  	if parallel {
@@ -704,7 +713,7 @@ index c3ef0331aadb1c6872284c56e5eada2405758fd2..73fe52177102e471bd5c15b331cb8d46
  		for _, sc := range statusChans {
  			if err := bottomHalf(<-sc, errs); err != nil {
  				errs = errors.Join(errs, err)
-@@ -685,22 +829,35 @@ func (u *Unpacker) unpack(
+@@ -714,22 +852,35 @@ func (u *Unpacker) unpack(
  	}
  
  	var chainID string
@@ -744,6 +753,53 @@ index c3ef0331aadb1c6872284c56e5eada2405758fd2..73fe52177102e471bd5c15b331cb8d46
  		"parallel": parallel,
  		"duration": time.Since(unpackStart),
  	}).Debug("image unpacked")
+diff --git a/core/unpack/unpacker_test.go b/core/unpack/unpacker_test.go
+index 54f1dc015ce9afce9a42a474a1647463638774dc..e3ecc7939e3cda68bf8cc0c1e8c13c14690aec07 100644
+--- a/core/unpack/unpacker_test.go
++++ b/core/unpack/unpacker_test.go
+@@ -375,6 +375,42 @@ func TestUnpackConfigSharingManifests(t *testing.T) {
+ 	}
+ }
+ 
++func TestUnpackSharedConfigWithPreparedLayers(t *testing.T) {
++	ctx := t.Context()
++	cs := imagetest.NewContentStore(ctx, t)
++	config := configDesc(cs, digest.FromString("diff"))
++	children, order := sharedConfigImage(config, 3, 1)
++	// The first two manifests share a chain. The last selects a signed one.
++	signed := children[order[2].Digest][1].Digest
++	u, err := NewUnpacker(ctx, cs.Store, WithLimiter(semaphore.NewWeighted(1)), WithUnpackPlatform(Platform{
++		Snapshotter: alreadyExistsSnapshotter{},
++		Applier:     failApplier{t},
++		PrepareLayer: func(_ context.Context, d ocispec.Descriptor, chainID, _ string) (snapshots.LayerPreparation, error) {
++			if d.Digest == signed {
++				return snapshots.LayerPreparation{Key: chainID + "-signed", GCQualifier: "signed"}, nil
++			}
++			return snapshots.LayerPreparation{Key: chainID}, nil
++		},
++	}))
++	require.NoError(t, err)
++
++	var fetched []digest.Digest
++	wrapped := u.Unpack(images.HandlerFunc(func(_ context.Context, d ocispec.Descriptor) ([]ocispec.Descriptor, error) {
++		if images.IsLayerType(d.MediaType) {
++			fetched = append(fetched, d.Digest)
++		}
++		return children[d.Digest], nil
++	}))
++	for _, d := range append(order, config) {
++		_, err := wrapped.Handle(ctx, d)
++		require.NoError(t, err)
++	}
++	res, err := u.Wait()
++	require.NoError(t, err)
++	assert.Equal(t, 2, res.Unpacks)
++	assert.Equal(t, []digest.Digest{children[order[0].Digest][1].Digest, signed, children[order[1].Digest][1].Digest}, fetched)
++}
++
+ // TestUnpackReferenceLimit verifies that the unpack handler counts every
+ // child the wrapped handler returns, queued layers included, and every
+ // extra copy of the layers queued under a second config.
 diff --git a/internal/cri/opts/container.go b/internal/cri/opts/container.go
 index 563d2a9835f8afa83f45977f3a6bf9f1d5d296eb..d5bd96855b1b3703b65df7dc368755027255d986 100644
 --- a/internal/cri/opts/container.go
@@ -834,7 +890,7 @@ index 563d2a9835f8afa83f45977f3a6bf9f1d5d296eb..d5bd96855b1b3703b65df7dc36875502
  	if err := images.Dispatch(ctx, u.Unpack(h), nil, i.Target()); err != nil {
  		_, _ = u.Wait()
 diff --git a/internal/cri/server/container_create.go b/internal/cri/server/container_create.go
-index 376628afe9f109b7989c778e1bd135c1eb686eeb..da3d0afd643833bf766b2d53298016879ede6387 100644
+index 3df493757324ecdd3a49c94e1b8bd5bca2d617f9..59ba7537a030b748429ababc86bb7bcefcd10dc5 100644
 --- a/internal/cri/server/container_create.go
 +++ b/internal/cri/server/container_create.go
 @@ -21,6 +21,7 @@ import (
@@ -1230,7 +1286,7 @@ index c680536dd9d027ddb1ba601aaa22e18d29bad35c..c798622e10d13a3acedd81a97b926cdd
 +	return i.IsUnpacked(ctx, snapshotter)
 +}
 diff --git a/internal/cri/server/images/image_pull.go b/internal/cri/server/images/image_pull.go
-index 34e0a19b11827814982954ade8ffa52893507802..a0149931c1643cf4c25092dab1fb7cd2eecf5f56 100644
+index 6874c72bd91d2fb97f36e4b0b1d5477469215a56..f5d5c799d66cb1d33a6229cefe6c7b8e446fca88 100644
 --- a/internal/cri/server/images/image_pull.go
 +++ b/internal/cri/server/images/image_pull.go
 @@ -25,6 +25,7 @@ import (
@@ -1241,15 +1297,15 @@ index 34e0a19b11827814982954ade8ffa52893507802..a0149931c1643cf4c25092dab1fb7cd2
  	"strconv"
  	"strings"
  	"sync"
-@@ -54,6 +55,7 @@ import (
- 	"github.com/containerd/containerd/v2/internal/cri/util"
+@@ -55,6 +56,7 @@ import (
+ 	"github.com/containerd/containerd/v2/internal/netpolicy"
  	snpkg "github.com/containerd/containerd/v2/pkg/snapshotters"
  	"github.com/containerd/containerd/v2/pkg/tracing"
 +	"github.com/containerd/containerd/v2/plugins"
  )
  
  // For image management:
-@@ -184,6 +186,14 @@ func (c *CRIImageService) PullImage(ctx context.Context, name string, credential
+@@ -185,6 +187,14 @@ func (c *CRIImageService) PullImage(ctx context.Context, name string, credential
  	// TODO: Add support for DisableSnapshotAnnotations, DiscardUnpackedLayers, ImagePullWithSyncFs and unpackDuplicationSuppressor
  	var image containerd.Image
  	if c.config.UseLocalImagePull {
@@ -1265,10 +1321,10 @@ index 34e0a19b11827814982954ade8ffa52893507802..a0149931c1643cf4c25092dab1fb7cd2
  	} else {
  		image, err = c.pullImageWithTransferService(ctx, ref, credentials, snapshotter, labels, imagePullProgressTimeout)
 diff --git a/internal/cri/server/images/service.go b/internal/cri/server/images/service.go
-index 9654d206ac0e16dcb39d54557420063442be9810..e73f8c8c7d22e662acfa1232bf2269d2ea2f0ec2 100644
+index 3c336eed97ee8e6072a278ffd42ef259d18629bc..f5797e55b93c9ec961ac05abda5e9e19da0aade2 100644
 --- a/internal/cri/server/images/service.go
 +++ b/internal/cri/server/images/service.go
-@@ -43,6 +43,8 @@ type imageClient interface {
+@@ -44,6 +44,8 @@ type imageClient interface {
  	ListImages(context.Context, ...string) ([]containerd.Image, error)
  	GetImage(context.Context, string) (containerd.Image, error)
  	Pull(context.Context, string, ...containerd.RemoteOpt) (containerd.Image, error)
@@ -3789,7 +3845,7 @@ index d7f4697b169c0cdab1082359bb77b8abbad36236..f9a389a73ae246edf37cf47a07f69188
  		},
  	})
 diff --git a/plugins/transfer/plugin.go b/plugins/transfer/plugin.go
-index 3fac37650ca122a6623b5d7b76dea6f1bcdc1abe..984a78a41af706b6a698cb7a325f26eac0526204 100644
+index a0b26f3150439067ad590727137d3e665e52c398..b73d3c2226d6560011764482c05f76474c284b57 100644
 --- a/plugins/transfer/plugin.go
 +++ b/plugins/transfer/plugin.go
 @@ -17,8 +17,10 @@
@@ -3803,7 +3859,7 @@ index 3fac37650ca122a6623b5d7b76dea6f1bcdc1abe..984a78a41af706b6a698cb7a325f26ea
  
  	"github.com/containerd/errdefs"
  	"github.com/containerd/log"
-@@ -26,14 +28,18 @@ import (
+@@ -26,15 +28,19 @@ import (
  	"github.com/containerd/plugin"
  	"github.com/containerd/plugin/registry"
  
@@ -3817,12 +3873,13 @@ index 3fac37650ca122a6623b5d7b76dea6f1bcdc1abe..984a78a41af706b6a698cb7a325f26ea
  	"github.com/containerd/containerd/v2/core/unpack"
  	"github.com/containerd/containerd/v2/defaults"
  	"github.com/containerd/containerd/v2/internal/kmutex"
+ 	"github.com/containerd/containerd/v2/internal/netpolicy"
  	"github.com/containerd/containerd/v2/pkg/imageverifier"
 +	snpkg "github.com/containerd/containerd/v2/pkg/snapshotters"
  	"github.com/containerd/containerd/v2/plugins"
  	specs "github.com/opencontainers/image-spec/specs-go/v1"
  
-@@ -89,10 +95,10 @@ func init() {
+@@ -90,10 +96,10 @@ func init() {
  
  			lc.MaxConcurrentUploadedLayers = config.MaxConcurrentUploadedLayers
  			lc.MaxConcurrentUnpacks = config.MaxConcurrentUnpacks
@@ -3834,7 +3891,7 @@ index 3fac37650ca122a6623b5d7b76dea6f1bcdc1abe..984a78a41af706b6a698cb7a325f26ea
  			lc.RegistryConfigPath = config.RegistryConfigPath
  			lc.DuplicationSuppressor = kmutex.New()
  
-@@ -101,6 +107,32 @@ func init() {
+@@ -108,6 +114,32 @@ func init() {
  	})
  }
  
@@ -3867,9 +3924,9 @@ index 3fac37650ca122a6623b5d7b76dea6f1bcdc1abe..984a78a41af706b6a698cb7a325f26ea
  func configureUnpackPlatforms(ic *plugin.InitContext, ms *metadata.DB, config *transferConfig, lc *local.TransferConfig) error {
  	// If UnpackConfiguration is not defined, set the default.
  	// If UnpackConfiguration is defined and empty, ignore.
-@@ -159,6 +191,11 @@ func configureUnpackPlatforms(ic *plugin.InitContext, ms *metadata.DB, config *t
- 			ConfigType:              uc.ConfigType,
- 			LayerTypes:              uc.LayerTypes,
+@@ -169,6 +201,11 @@ func configureUnpackPlatforms(ic *plugin.InitContext, ms *metadata.DB, config *t
+ 		if config.SyncFs {
+ 			up.ApplyOpts = []diff.ApplyOpt{diff.WithSyncFs(true)}
  		}
 +		// Set the optional dm-verity prepare layer if the snapshotter supports it.
 +		if slices.Contains(snCapabilities, plugins.CapabilityDmverityReferrers) {
@@ -3879,6 +3936,50 @@ index 3fac37650ca122a6623b5d7b76dea6f1bcdc1abe..984a78a41af706b6a698cb7a325f26ea
  		lc.UnpackPlatforms = append(lc.UnpackPlatforms, up)
  	}
  	return nil
+diff --git a/plugins/transfer/plugin_test.go b/plugins/transfer/plugin_test.go
+index 480cd03c5e076a9ae8c1c2d4b0c59579e0c972fa..9085c7ad0272c06ca9cebb320eabdfe49bcc61e2 100644
+--- a/plugins/transfer/plugin_test.go
++++ b/plugins/transfer/plugin_test.go
+@@ -46,6 +46,7 @@ import (
+ 	"github.com/containerd/containerd/v2/internal/netpolicy"
+ 	"github.com/containerd/containerd/v2/internal/netpolicy/netpolicytest"
+ 	"github.com/containerd/containerd/v2/pkg/namespaces"
++	"github.com/containerd/containerd/v2/pkg/snapshotters"
+ 	"github.com/containerd/containerd/v2/plugins"
+ 	contentlocal "github.com/containerd/containerd/v2/plugins/content/local"
+ 	"github.com/containerd/errdefs"
+@@ -191,6 +192,31 @@ func TestConfigureUnpackPlatformsSyncFs(t *testing.T) {
+ 	}
+ }
+ 
++func TestConfigureUnpackPlatformsDmverityWithSyncFs(t *testing.T) {
++	platform := platforms.DefaultSpec()
++	candidates := []*plugin.Registration{newTestDiffPlugin("usable", testApplier{}, nil, platform)}
++	ms, ic := newTestInitContext(t, map[string]snapshots.Snapshotter{"erofs": &testSnapshotter{}}, candidates)
++	ic.Plugins().Get(plugins.SnapshotPlugin, "erofs").Meta.Capabilities = []string{plugins.CapabilityDmverityReferrers}
++	config := transferConfig{
++		SyncFs: true,
++		UnpackConfiguration: []unpackConfiguration{
++			{Platform: platforms.Format(platform), Snapshotter: "erofs"},
++		},
++	}
++	var lc local.TransferConfig
++	require.NoError(t, configureUnpackPlatforms(ic, ms, &config, &lc))
++	require.Len(t, lc.UnpackPlatforms, 1)
++	up := lc.UnpackPlatforms[0]
++	require.NotNil(t, up.PrepareLayer)
++	layer := ocispec.Descriptor{Annotations: map[string]string{snapshotters.TargetLayerDmverityLabel: "target"}}
++	var applied diff.ApplyConfig
++	for _, opt := range up.ApplyOpts {
++		require.NoError(t, opt(t.Context(), layer, &applied))
++	}
++	assert.True(t, applied.SyncFs)
++	assert.Contains(t, applied.ProcessorPayloads, snapshotters.TargetLayerDmverityLabel)
++}
++
+ func TestTransferConfigEnforceDestinationPolicy(t *testing.T) {
+ 	def := defaultConfig()
+ 	require.NotNil(t, def.EnforceDestinationPolicy)
 diff --git a/plugins/types.go b/plugins/types.go
 index 1f67d000743f0fac9495487f3afa007e844a90d5..a96e20d50b26dba59b8e26b9e75eadfdda62c9e7 100644
 --- a/plugins/types.go
