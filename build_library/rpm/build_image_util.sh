@@ -1025,6 +1025,8 @@ _remove_unused_systemd_components_rpm() {
     sudo rm -f "${root_fs_dir}/usr/lib/systemd/systemd-homed"
     sudo rm -f "${root_fs_dir}/usr/lib/systemd/systemd-homework"
     sudo rm -f "${root_fs_dir}/usr/bin/homectl"
+    # A link to homectl in newer systemd.
+    sudo rm -f "${root_fs_dir}/usr/bin/systemd-home-fallback-shell"
     sudo rm -f "${root_fs_dir}/usr/lib/security/pam_systemd_home.so"
     
     # Also clean up /etc symlinks left by RPM presets — dangling links here
