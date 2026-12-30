@@ -69,6 +69,10 @@ packages:
   net-misc/wget: wget2
   # was: gptfdisk
   sys-apps/gptfdisk: gdisk
+  # was: net-tools, which contains hostname on 3.0
+  sys-apps/net-tools:
+    - net-tools
+    - hostname
   # was: grub2
   sys-boot/grub:
     - grub2-common
@@ -118,7 +122,11 @@ packages:
   # other package of the 4.0 image requires them, so name them.  Without
   # systemd-networkd dracut leaves bootengine's network modules out of the
   # initrd and Ignition cannot reach the metadata service.
-  sys-apps/systemd: systemd systemd-networkd systemd-resolved systemd-journal-remote polkit systemd-container bzip2 zstd libselinux-utils selinux-policy selinux-policy-targeted container-selinux policycoreutils ca-certificates irqbalance rsyslog
+  # The dependency walk does not reach sys-fs/e2fsprogs or dev-libs/openssl,
+  # and nothing on 4.0 requires e2fsprogs (mkfs.ext4, e2fsck, resize2fs) or
+  # openssl; on 3.0 btrfs-progs and curl do.  dracut copies mkfs.ext4 from the
+  # image into the initrd for Ignition.
+  sys-apps/systemd: systemd systemd-networkd systemd-resolved systemd-journal-remote polkit systemd-container bzip2 zstd libselinux-utils selinux-policy selinux-policy-targeted container-selinux policycoreutils ca-certificates irqbalance rsyslog e2fsprogs openssl
 
   # Azure Linux 4 follows Fedora: openssh no longer requires openssh-clients
   # and openssh-server as it does on 3.0.
