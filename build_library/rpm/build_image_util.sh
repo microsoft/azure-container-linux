@@ -1190,6 +1190,12 @@ _configure_misc_rpm() {
     # Remove umask.sh installed by Azure Linux bash RPM to align with upstream Flatcar behavior
     sudo rm -f "${root_fs_dir}/etc/profile.d/umask.sh"
 
+    # Azure Linux 4's pam installs pam_timestamp_check set-user-ID root; 3.0's
+    # has no such bit.
+    if [[ -f "${root_fs_dir}/usr/bin/pam_timestamp_check" ]]; then
+        sudo chmod u-s "${root_fs_dir}/usr/bin/pam_timestamp_check"
+    fi
+
     # Blacklist cfg80211 (wireless) — the Azure Linux kernel ships it as a
     # module but no WiFi hardware exists on cloud/VM targets, and the
     # regulatory.db firmware file is not present.
