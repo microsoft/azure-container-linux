@@ -216,15 +216,20 @@ reboot_and_wait() {
     diag_dir="${DIAGNOSTICS_DIR:-/tmp}"
     mkdir -p "$diag_dir"
     prefix="${diag_dir}/$(date +%Y%m%d-%H%M%S)-${VM_NAME}"
+    # Azure CLI errors can contain signed URLs. Publish only stdout.
     az vm get-instance-view --resource-group "$VM_RG" --name "$VM_NAME" \
         --query 'instanceView.{statuses:statuses,vmAgent:vmAgent.statuses}' \
-        -o json 2>&1 | tee "${prefix}-instance-view.json" || true
-    az vm boot-diagnostics get-boot-log --resource-group "$VM_RG" --name "$VM_NAME" 2>&1 \
-        | jq -r . > "${prefix}-serial.log" || true
-
-    info "Full serial log: ${prefix}-serial.log ($(wc -c <"${prefix}-serial.log") bytes); last 200 lines:"
-    tail -200 "${prefix}-serial.log" | sed 's/^/  [serial] /' || true
-    info "Diagnostics saved to ${prefix}-{instance-view.json,serial.log}"
+        -o json 2>/dev/null | tee "${prefix}-instance-view.json" || warn "Could not capture the VM instance view"
+    if ! az vm boot-diagnostics get-boot-log --resource-group "$VM_RG" --name "$VM_NAME" \
+        > "${prefix}-serial.log" 2>/dev/null; then
+        warn "Could not retrieve the serial console log from Azure boot diagnostics"
+    elif [[ ! -s "${prefix}-serial.log" ]]; then
+        warn "Boot diagnostics returned an empty serial console log"
+    else
+        info "Full serial log: ${prefix}-serial.log ($(wc -c <"${prefix}-serial.log") bytes); last 200 lines:"
+        tail -200 "${prefix}-serial.log" | sed 's/^/  [serial] /' || true
+    fi
+    info "VM diagnostics: ${prefix}-{instance-view.json,serial.log}"
     error "VM did not come back after reboot"
     return 1
 }
