@@ -195,36 +195,125 @@ capture_security_profile_state() {
     info "Captured the original acl-node-security-profile tag"
 }
 
+reboot_diagnostics_az() {
+    # Bound each read independently. Azure CLI errors can contain signed URLs.
+    timeout --signal=TERM --kill-after=2s 15s az "$@" --only-show-errors 2>/dev/null
+}
+
+download_reboot_blob() {
+    local file="$1" storage_uri="$2" uri="$3" name="${1##*/}"
+    local blob_pattern='^https://([a-z0-9]{3,24})\.blob\.core\.windows\.net/([a-z0-9][a-z0-9-]+)/([A-Za-z0-9_][A-Za-z0-9_.-]*)$'
+    local signature='[?&]sig=[^&]+'
+    if [[ ! "${uri%%\?*}" =~ $blob_pattern ]]; then
+        warn "Missing or invalid boot diagnostics URI for $name"
+        return
+    fi
+    local account="${BASH_REMATCH[1]}" container="${BASH_REMATCH[2]}" blob="${BASH_REMATCH[3]}"
+    # An inherited storage connection string can override --account-name.
+    local -x AZURE_STORAGE_CONNECTION_STRING="" AZURE_STORAGE_KEY="" AZURE_STORAGE_SAS_TOKEN=""
+    if [[ -n "$storage_uri" ]]; then
+        if [[ "${storage_uri%/}" != "https://${account}.blob.core.windows.net" ]]; then
+            warn "Skipping $name: URI does not match the VM's boot diagnostics storage"
+            return
+        fi
+    elif [[ "$uri" =~ $signature ]]; then
+        # The CLI ignores SAS tokens in login mode. Never put the token in argv.
+        local -x AZURE_STORAGE_AUTH_MODE=key
+        AZURE_STORAGE_SAS_TOKEN="${uri#*\?}"
+    else
+        warn "Missing managed boot diagnostics signature for $name"
+        return
+    fi
+
+    if reboot_diagnostics_az storage blob download \
+        --account-name "$account" --container-name "$container" --name "$blob" \
+        --file "$file" --no-progress -o none >/dev/null; then
+        if [[ -s "$file" ]]; then
+            info "Saved $file"
+            return
+        fi
+        warn "Azure returned an empty $name"
+    else
+        warn "Could not download $name (exit $?)"
+    fi
+    rm -f -- "$file" || warn "Could not remove incomplete $name"
+}
+
+capture_reboot_diagnostics() (
+    # Keep signed URIs out of shell traces and isolate each attempt, including in /tmp.
+    set +x
+    umask 077
+    local captured_at="$1" ssh_exit="$2" last_boot_id="$3"
+    local root="${DIAGNOSTICS_DIR:-/tmp}" dir view summary storage_uri="" uris
+    local -a vm_args=(--resource-group "$VM_RG" --name "$VM_NAME" -o json)
+    if ! mkdir -p -- "$root" 2>/dev/null || ! dir=$(mktemp -d -- "$root/reboot.XXXXXXXX" 2>/dev/null); then
+        warn "Could not create a private reboot diagnostics directory"
+        return
+    fi
+
+    if view=$(reboot_diagnostics_az vm get-instance-view "${vm_args[@]}" \
+        --query '{vmId:vmId,diagnosticsProfile:diagnosticsProfile,instanceView:instanceView}') &&
+        jq -e 'type == "object"' >/dev/null 2>&1 <<< "$view"; then
+        storage_uri=$(jq -r '.diagnosticsProfile.bootDiagnostics?.storageUri? // empty' <<< "$view")
+        uris=$(jq -c '.instanceView.bootDiagnostics?' <<< "$view")
+        # Save only structured status fields, not free-form messages or blob URIs.
+        if summary=$(jq -e --arg at "$captured_at" --arg boot "$last_boot_id" --argjson rc "$ssh_exit" '
+            def field: strings | select(test("^[[:alnum:] ._:/()+-]+$"));
+            def statuses: [.[]? | objects | {code, level, displayStatus, time}
+                           | map_values(field) | select(.code or .displayStatus)];
+            {vmId: ((.vmId | field) // null), capturedAt: $at, lastBootId: $boot, rebootSshExitCode: $rc,
+             statuses: (.instanceView.statuses | statuses),
+             vmAgent: (.instanceView.vmAgent.statuses | statuses)}
+            | .powerState = ([.statuses[].code | strings | select(startswith("PowerState/"))][0])
+            | select(.vmId or .statuses[0] or .vmAgent[0])
+        ' 2>/dev/null <<< "$view") && printf '%s\n' "$summary" > "$dir/instance-view.json"; then
+            info "Saved $dir/instance-view.json"
+            printf '%s\n' "$summary"
+            if ! jq -e '.vmId and .powerState and .vmAgent[0]' >/dev/null <<< "$summary"; then
+                warn "Incomplete instance view: missing VM ID, power state or agent status"
+            fi
+        else
+            warn "Could not save VM instance view"
+            rm -f -- "$dir/instance-view.json" || warn "Could not remove incomplete instance view"
+        fi
+    else
+        warn "Could not read VM instance view"
+    fi
+
+    # Managed storage omits the blob URIs from the instance view.
+    if [[ -z "$storage_uri" ]]; then
+        if ! uris=$(reboot_diagnostics_az vm boot-diagnostics get-boot-log-uris "${vm_args[@]}") ||
+            ! jq -e 'type == "object"' >/dev/null 2>&1 <<< "$uris"; then
+            warn "Could not retrieve boot diagnostics URIs"
+            return
+        fi
+    fi
+    download_reboot_blob "$dir/serial.log" "$storage_uri" "$(jq -r '.serialConsoleLogBlobUri? // empty' <<< "$uris")"
+    download_reboot_blob "$dir/screenshot.bmp" "$storage_uri" "$(jq -r '.consoleScreenshotBlobUri? // empty' <<< "$uris")"
+)
+
 reboot_and_wait() {
-    local old new reboot_timeout
+    local old new reboot_timeout captured_at reboot_ssh_exit=0 last_boot_id=unavailable
     reboot_timeout="${VM_BOOT_TIMEOUT:-$VM_SSH_TIMEOUT}"
     old=$(boot_id) || { error "Cannot read boot_id - VM unreachable?"; return 1; }
     info "Rebooting VM ${VM_NAME} via SSH (old boot_id=${old})..."
     timeout --signal=TERM --kill-after=5s 15s \
-        ssh "${SSH_OPTS[@]}" "${VM_SSH_USER}@${VM_IP}" "sudo reboot" || true
+        ssh "${SSH_OPTS[@]}" "${VM_SSH_USER}@${VM_IP}" "sudo reboot" || reboot_ssh_exit=$?
     local deadline=$(( $(date +%s) + reboot_timeout ))
     while (( $(date +%s) < deadline )); do
-        new=$(boot_id) && [[ "$new" != "$old" ]] && {
-            info "VM rebooted (new boot_id=${new})"
-            return 0
-        }
+        if new=$(boot_id); then
+            last_boot_id="$new"
+            if [[ "$new" != "$old" ]]; then
+                info "VM rebooted (new boot_id=${new})"
+                return 0
+            fi
+        fi
         sleep 2
     done
-    warn "VM did not come back after reboot within ${reboot_timeout}s - capturing VM diagnostics"
-
-    local diag_dir prefix
-    diag_dir="${DIAGNOSTICS_DIR:-/tmp}"
-    mkdir -p "$diag_dir"
-    prefix="${diag_dir}/$(date +%Y%m%d-%H%M%S)-${VM_NAME}"
-    az vm get-instance-view --resource-group "$VM_RG" --name "$VM_NAME" \
-        --query 'instanceView.{statuses:statuses,vmAgent:vmAgent.statuses}' \
-        -o json 2>&1 | tee "${prefix}-instance-view.json" || true
-    az vm boot-diagnostics get-boot-log --resource-group "$VM_RG" --name "$VM_NAME" 2>&1 \
-        | jq -r . > "${prefix}-serial.log" || true
-
-    info "Full serial log: ${prefix}-serial.log ($(wc -c <"${prefix}-serial.log") bytes); last 200 lines:"
-    tail -200 "${prefix}-serial.log" | sed 's/^/  [serial] /' || true
-    info "Diagnostics saved to ${prefix}-{instance-view.json,serial.log}"
+    captured_at=$(date -u +%FT%TZ) || warn "Could not timestamp the reboot timeout"
+    warn "${captured_at:+$captured_at: }VM did not come back after reboot within ${reboot_timeout}s" \
+        "(reboot SSH exit=$reboot_ssh_exit, last boot_id=$last_boot_id)"
+    capture_reboot_diagnostics "$captured_at" "$reboot_ssh_exit" "$last_boot_id" || warn "Reboot diagnostics incomplete"
     error "VM did not come back after reboot"
     return 1
 }
