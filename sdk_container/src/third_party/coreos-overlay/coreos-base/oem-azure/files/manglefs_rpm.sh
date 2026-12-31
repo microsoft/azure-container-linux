@@ -74,13 +74,22 @@ if [[ -f "${rootfs}/usr/lib/systemd/system/chronyd.service" ]]; then
         "${rootfs}/usr/lib/systemd/system/chronyd.service"
 
     # Update ExecStart to use -f /usr/lib/chrony/chrony.conf
+    # (the second expression is the unit of Azure Linux 4)
     sed -i \
-        's|^ExecStart=/usr/sbin/chronyd $OPTIONS$|ExecStart=/usr/sbin/chronyd -f /usr/lib/chrony/chrony.conf $OPTIONS|' \
+        -e 's|^ExecStart=/usr/sbin/chronyd $OPTIONS$|ExecStart=/usr/sbin/chronyd -f /usr/lib/chrony/chrony.conf $OPTIONS|' \
+        -e 's|^ExecStart=!/usr/sbin/chronyd -n $OPTIONS$|ExecStart=!/usr/sbin/chronyd -n -f /usr/lib/chrony/chrony.conf $OPTIONS|' \
         "${rootfs}/usr/lib/systemd/system/chronyd.service"
 
-    # Azure Linux adds this command, but its chrony-helper does not implement it,
-    # leaving chronyd failed after a clean stop.
-    if ! grep -qE '^ExecStopPost=.*/chrony-helper remove-daemon-state$' \
+    if ! grep -qE '^ExecStart=.* -f /usr/lib/chrony/chrony\.conf ' \
+        "${rootfs}/usr/lib/systemd/system/chronyd.service"; then
+        echo "ERROR: unexpected chronyd.service ExecStart= after mangle" >&2
+        exit 1
+    fi
+
+    # Azure Linux 3 adds this command, but its chrony-helper does not implement it,
+    # leaving chronyd failed after a clean stop. Azure Linux 4 has no chrony-helper.
+    if [[ -e "${rootfs}/usr/libexec/chrony-helper" ]] &&
+       ! grep -qE '^ExecStopPost=.*/chrony-helper remove-daemon-state$' \
         "${rootfs}/usr/lib/systemd/system/chronyd.service"; then
         echo "ERROR: expected chrony-helper remove-daemon-state line not found" >&2
         exit 1
@@ -117,6 +126,20 @@ fi
 mkdir -p "${rootfs}/usr/lib/systemd/system/chronyd.service.d"
 cp "${script_dir}/chrony-hyperv.conf" \
    "${rootfs}/usr/lib/systemd/system/chronyd.service.d/"
+# The unit of Azure Linux 4 sets User=chrony, which applies to ExecStartPre= too.
+# chrony-azure-ptp writes below /run: "!" runs it as root, inside the unit's
+# sandbox.
+if grep -q '^User=' "${rootfs}/usr/lib/systemd/system/chronyd.service" 2>/dev/null; then
+    sed -i \
+        's|^ExecStartPre=-/usr/libexec/chrony-azure-ptp$|ExecStartPre=-!/usr/libexec/chrony-azure-ptp|' \
+        "${rootfs}/usr/lib/systemd/system/chronyd.service.d/chrony-hyperv.conf"
+
+    if ! grep -qx 'ExecStartPre=-!/usr/libexec/chrony-azure-ptp' \
+        "${rootfs}/usr/lib/systemd/system/chronyd.service.d/chrony-hyperv.conf"; then
+        echo "ERROR: unexpected chrony-hyperv.conf ExecStartPre= after mangle" >&2
+        exit 1
+    fi
+fi
 
 # Chrony tmpfiles: /var/lib/chrony dir + /etc/chrony.keys copy-on-boot
 if [[ -f "${script_dir}/var-chrony.conf" ]]; then
