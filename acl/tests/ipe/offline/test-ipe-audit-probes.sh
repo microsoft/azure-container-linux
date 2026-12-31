@@ -303,27 +303,30 @@ test_probe_matrix_summary() (
 )
 
 test_erofs_profile() {
-    local expected stock_containerd no_referrers config
-    expected="version = 3
+    local expected stock_containerd config
+    expected="version = 4
 [plugins]
   [plugins.'io.containerd.cri.v1.images']
     snapshotter = 'erofs'
   [plugins.'io.containerd.service.v1.diff-service']
     default = ['erofs', 'walking']
   [plugins.'io.containerd.snapshotter.v1.erofs']
-    enable_dmverity_referrers = true"
+    dmverity_mode = ''
+    verify_dmverity_signatures = true"
     ipe_check_erofs_profile <<< "${expected}"
+    ipe_check_erofs_profile <<< "${expected}"$'\nenable_dmverity_referrers = false'
 
-    # Stock containerd2 without the ACL referrer patch falls back to overlayfs.
     stock_containerd="version = 3
 [plugins]
   [plugins.'io.containerd.cri.v1.images']
     snapshotter = 'overlayfs'
   [plugins.'io.containerd.service.v1.diff-service']
     default = ['walking']"
-    no_referrers="${expected/enable_dmverity_referrers = true/}"
-    for config in "${stock_containerd}" "${no_referrers}" \
-        "${expected/enable_dmverity_referrers = true/enable_dmverity_referrers = false}"; do
+    for config in "${stock_containerd}" \
+        "${expected/verify_dmverity_signatures = true/enable_dmverity_referrers = true}" \
+        "${expected/verify_dmverity_signatures = true/verify_dmverity_signatures = false}" \
+        "${expected/\'\'/\'off\'}" "${expected/\'\'/\'on\'}" \
+        "${expected}"$'\nenable_dmverity_referrers = true'; do
         if ipe_check_erofs_profile <<< "${config}"; then
             echo "EROFS profile check accepted a config without signed EROFS" >&2
             return 1

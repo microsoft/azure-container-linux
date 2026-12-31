@@ -1,19 +1,44 @@
 # Imported when IPE is activated at boot
 version = 4
+required_plugins = [
+  "io.containerd.snapshotter.v1.erofs",
+  "io.containerd.differ.v1.erofs",
+  "io.containerd.service.v1.diff-service",
+  "io.containerd.mount-handler.v1.erofs",
+  "io.containerd.mount-manager.v1.bolt",
+  "io.containerd.transfer.v1.local",
+  "io.containerd.podsandbox.controller.v1.podsandbox",
+  "io.containerd.grpc.v1.cri",
+]
 
 [plugins."io.containerd.snapshotter.v1.erofs"]
-  enable_dmverity_referrers = true
-  # Supply the container-file label missing from unlabeled EROFS contents so
-  # existing SELinux policy can transition container processes to spc_t.
-  # This mount-wide context overrides individual file labels.
-  # Before switching AKS to enable_selinux=true, resolve the EROFS SELinux issue
-  # below and omit this fallback for SELinux-enabled CRI so its workload/MCS
-  # label is used without duplicate context= options:
-  # https://dev.azure.com/mariner-org/ACL/_workitems/edit/25166
+  # Keep the default auto mode for ordinary tar snapshots, including older
+  # parents without verity metadata. Declared signatures are always verified.
+  verify_dmverity_signatures = true
+  # Explicit workload mount labels (including MCS) take precedence.
   ovl_mount_options = ['context="system_u:object_r:container_file_t:s0"']
 
 [plugins."io.containerd.cri.v1.images"]
   snapshotter = "erofs"
 
+[plugins."io.containerd.cri.v1.images".runtime_platforms.runc]
+  # Prefer the native sibling on the host architecture; tar-only images match too.
+  platform = "linux(+erofs)"
+  snapshotter = "erofs"
+
 [plugins."io.containerd.service.v1.diff-service"]
   default = ["erofs", "walking"]
+
+[plugins."io.containerd.transfer.v1.local"]
+  check_platform_supported = true
+
+[[plugins."io.containerd.transfer.v1.local".unpack_config]]
+  platform = "linux"
+  snapshotter = "overlayfs"
+  differ = "walking"
+
+[[plugins."io.containerd.transfer.v1.local".unpack_config]]
+  platform = "linux(+erofs)"
+  snapshotter = "erofs"
+  differ = "erofs"
+  optional = false

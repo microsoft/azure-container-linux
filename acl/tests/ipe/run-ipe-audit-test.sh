@@ -462,12 +462,16 @@ ipe_check_erofs_profile() {
         }
         /^\[/ { section = $0 }
         section == "[plugins.\"io.containerd.snapshotter.v1.erofs\"]" &&
-            /^enable_dmverity_referrers =/ { referrers = ($0 == "enable_dmverity_referrers = true") }
+            /^verify_dmverity_signatures =/ { verify = ($0 == "verify_dmverity_signatures = true") }
+        section == "[plugins.\"io.containerd.snapshotter.v1.erofs\"]" &&
+            /^dmverity_mode =/ { compatible = ($0 ~ /^dmverity_mode = "(auto)?"$/) }
+        section == "[plugins.\"io.containerd.snapshotter.v1.erofs\"]" &&
+            $0 == "enable_dmverity_referrers = true" { referrers = 1 }
         section == "[plugins.\"io.containerd.cri.v1.images\"]" &&
             /^snapshotter =/ { snapshotter = ($0 == "snapshotter = \"erofs\"") }
         section == "[plugins.\"io.containerd.service.v1.diff-service\"]" &&
             /^default =/ { differ = ($0 == "default = [\"erofs\", \"walking\"]") }
-        END { if (!referrers || !snapshotter || !differ) exit 1 }
+        END { if (!verify || !compatible || referrers || !snapshotter || !differ) exit 1 }
     '
 }
 
@@ -551,10 +555,8 @@ containerd_cmdline="$(tr '\0' ' ' < "/proc/${containerd_pid}/cmdline")" ||
     fail "containerd is not using the IPE-selected config"
 containerd_defaults="$(/usr/bin/containerd config default)" ||
     fail "could not read containerd's default configuration"
-# The node selector may fall back to the base config in audit mode, but a
-# built IPE image must ship a containerd with dm-verity referrer support.
-grep -Eq '^[[:space:]]*enable_dmverity_referrers[[:space:]]*=' <<< "${containerd_defaults}" ||
-    fail "containerd lacks dm-verity referrer support; the image must ship the ACL containerd2 build."
+grep -Eq '^[[:space:]]*verify_dmverity_signatures[[:space:]]*=' <<< "${containerd_defaults}" ||
+    fail "containerd lacks native EROFS signature verification; the image must ship the ACL containerd2 build."
 grep -Fq '"/usr/share/containerd/acl-erofs.toml"' /run/containerd/acl-config.toml ||
     fail "containerd selected the base profile fallback instead of the EROFS profile."
 /usr/bin/containerd --config /run/containerd/acl-config.toml config dump | ipe_check_erofs_profile ||

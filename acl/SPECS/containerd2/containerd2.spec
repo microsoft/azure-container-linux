@@ -7,7 +7,7 @@
 Summary: Industry-standard container runtime
 Name: %{upstream_name}2
 Version: 2.3.9
-Release: 2%{?dist}
+Release: 3%{?dist}
 License: ASL 2.0
 Group: Tools/Container
 URL: https://www.containerd.io
@@ -28,6 +28,7 @@ Patch6: cri-inherit-pod-mcs.patch
 Patch7: fsmount-selinux-context.patch
 Patch8: explicit-mount-label-precedence.patch
 Patch9: erofs-selinux-mount-devices.patch
+Patch10: erofs-native-publisher.patch
 
 %{?systemd_requires}
 
@@ -108,6 +109,10 @@ fi
 %dir /opt/containerd/lib
 
 %changelog
+* Wed Dec 30 2026 ACL Development - 2.3.9-3
+- Preserve native EROFS publisher trees and verify declared signatures on activation.
+- Carry the selected image platform through CRI pulls, recovery and snapshot use.
+
 * Wed Dec 30 2026 Dallas Delaney <dadelan@microsoft.com> - 2.3.9-2
 - Rebase on FastTrack 2.3.9-1 for CVE-2026-53490, CVE-2026-156993 and CVE-2026-156994.
 - Retain the CVE-2026-97044 and CVE-2026-97047 backports and ACL EROFS and SELinux patches.

@@ -378,13 +378,7 @@ test_containerd_profile_selection() (
     local base="${CASE_DIR}/base \"quoted\" config.toml"
     local original="${CASE_DIR}/original.toml"
     local final="${CASE_DIR}/run/acl-config.toml"
-    local scenario local_pull fallback extra unpack_differ overlay_differ
-    local host_arch foreign_arch unpack_arch check_platform
-    case "$(uname -m)" in
-        x86_64) host_arch=amd64; foreign_arch=arm64 ;;
-        aarch64) host_arch=arm64; foreign_arch=amd64 ;;
-        *) echo "Unsupported test architecture" >&2; return 1 ;;
-    esac
+    local scenario extra expected mode
 
     mkdir -p "${CASE_DIR}/bin"
     printf '0\n' > "${IPE_DIR}/enforce"
@@ -397,7 +391,7 @@ test_containerd_profile_selection() (
 set -euo pipefail
 
 if [[ "$#" == 2 && "$1" == config && "$2" == default ]]; then
-    printf '[plugins."io.containerd.snapshotter.v1.erofs"]\nenable_dmverity_referrers = false\n'
+    printf '[plugins."io.containerd.snapshotter.v1.erofs"]\nverify_dmverity_signatures = false\n'
     printf '[plugins."io.containerd.cri.v1.images"]\nmax_concurrent_downloads = 7\n'
     exit 0
 fi
@@ -409,16 +403,39 @@ grep -Fq "${ACL_CONTAINERD_EROFS_CONFIG}" "$2" || {
 }
 
 cat <<TOML
+required_plugins = ["io.containerd.differ.v1.erofs"]
+disabled_plugins = []
 [plugins."io.containerd.snapshotter.v1.erofs"]
-enable_dmverity_referrers = true
+verify_dmverity_signatures = ${TEST_VERIFY}
 dmverity_mode = "${TEST_DMVERITY_MODE}"
+${TEST_REFERRERS}
 [plugins."io.containerd.cri.v1.images"]
 snapshotter = "erofs"
 max_concurrent_downloads = ${TEST_CRI_DOWNLOADS}
 use_local_image_pull = ${TEST_LOCAL_PULL}
+disable_snapshot_annotations = true
+discard_unpacked_layers = false
+image_pull_with_sync_fs = false
+[plugins."io.containerd.cri.v1.images".runtime_platforms.runc]
+platform = "linux(+erofs)"
+snapshotter = "erofs"
+[plugins."io.containerd.cri.v1.runtime".containerd]
+default_runtime_name = "${TEST_RUNTIME}"
+[plugins."io.containerd.cri.v1.runtime".containerd.runtimes.runc]
+runtime_type = "io.containerd.runc.v2"
+snapshotter = "${TEST_RUNTIME_SNAPSHOTTER}"
+sandboxer = "${TEST_SANDBOXER}"
 [plugins."io.containerd.service.v1.diff-service"]
 default = ["erofs", "walking"]
-${TEST_UNPACK_CONFIG}
+[plugins."io.containerd.transfer.v1.local"]
+check_platform_supported = true
+[[plugins."io.containerd.transfer.v1.local".unpack_config]]
+platform = "${TEST_UNPACK_PLATFORM}"
+snapshotter = "erofs"
+differ = "${TEST_UNPACK_DIFFER}"
+optional = false
+config_type = ""
+layer_types = []
 TOML
 EOF
         chmod +x "${CASE_DIR}/bin/containerd"
@@ -427,132 +444,109 @@ EOF
     export PATH="${CASE_DIR}/bin:${PATH}"
     export ACL_IPE_DIR="${IPE_DIR}"
     export ACL_CONTAINERD_CONFIG_PATH="${final}"
-    export ACL_CONTAINERD_EROFS_CONFIG="${erofs}"
+    export ACL_CONTAINERD_EROFS_CONFIG="${CASE_DIR}/acl-erofs.toml"
 
     printf 'version = 2\nroot = "/var/lib/containerd-provider"\n' > "${CASE_DIR}/relative.toml"
-    for scenario in compatible transfer-concurrency cri-concurrency local-pull dmverity-off \
-        unpack-compatible unpack-overlayfs unpack-wrong-arch unpack-platform-unchecked \
-        unpack-mixed-arch unpack-split-entries; do
-        local_pull=false
-        fallback=false
+    for scenario in compatible transfer-concurrency cri-concurrency local-pull dmverity-off dmverity-on \
+        referrers unsigned other-handler runtime-snapshotter sandboxer unpack-platform unpack-differ; do
+        cp "${erofs}" "${ACL_CONTAINERD_EROFS_CONFIG}"
+        expected=reject
         extra=""
         export TEST_CRI_DOWNLOADS=7
+        export TEST_LOCAL_PULL=false
+        export TEST_VERIFY=true
+        export TEST_REFERRERS=""
         export TEST_DMVERITY_MODE=auto
-        export TEST_UNPACK_CONFIG=""
+        export TEST_RUNTIME=runc
+        export TEST_RUNTIME_SNAPSHOTTER=""
+        export TEST_SANDBOXER=podsandbox
+        export TEST_UNPACK_PLATFORM="linux(+erofs)"
+        export TEST_UNPACK_DIFFER=erofs
 
         case "${scenario}" in
+            compatible) expected=accept ;;
             transfer-concurrency)
+                expected=accept
                 extra=$'[plugins."io.containerd.transfer.v1.local"]\nmax_concurrent_downloads = 4'
                 ;;
             cri-concurrency)
                 extra='max_concurrent_downloads = 4'
                 TEST_CRI_DOWNLOADS=4
-                fallback=true
                 ;;
-            local-pull)
-                local_pull=true
-                fallback=true
+            local-pull) TEST_LOCAL_PULL=true ;;
+            dmverity-off|dmverity-on)
+                TEST_DMVERITY_MODE="${scenario#dmverity-}"
+                extra=$'[plugins."io.containerd.snapshotter.v1.erofs"]\n'"dmverity_mode = \"${TEST_DMVERITY_MODE}\""
                 ;;
-            dmverity-off)
-                TEST_DMVERITY_MODE=off
-                extra=$'[plugins."io.containerd.snapshotter.v1.erofs"]\ndmverity_mode = "off"'
-                fallback=true
+            referrers)
+                TEST_REFERRERS="enable_dmverity_referrers = true"
+                extra=$'[plugins."io.containerd.snapshotter.v1.erofs"]\n'"${TEST_REFERRERS}"
                 ;;
-            unpack-*)
-                unpack_differ=erofs
-                overlay_differ=walking
-                unpack_arch="${host_arch}"
-                check_platform=true
-                case "${scenario}" in
-                    unpack-wrong-arch|unpack-platform-unchecked|unpack-mixed-arch)
-                        unpack_arch="${foreign_arch}"
-                        ;;
-                esac
-                [[ "${scenario}" != unpack-platform-unchecked ]] || check_platform=false
-                extra="[plugins.\"io.containerd.transfer.v1.local\"]
-check_platform_supported = ${check_platform}"
-                if [[ "${scenario}" == unpack-split-entries ]]; then
-                    unpack_differ=walking
-                    overlay_differ=erofs
-                fi
-                if [[ "${scenario}" != unpack-overlayfs ]]; then
-                    extra+="
-[[plugins.\"io.containerd.transfer.v1.local\".unpack_config]]
-platform = \"linux(+erofs)/${unpack_arch}\"
-snapshotter = \"erofs\"
-differ = \"${unpack_differ}\""
-                fi
-                if [[ "${scenario}" == unpack-mixed-arch ]]; then
-                    extra+="
-[[plugins.\"io.containerd.transfer.v1.local\".unpack_config]]
-platform = \"linux/${host_arch}\"
-snapshotter = \"erofs\"
-differ = \"erofs\""
-                fi
-                extra+="
-[[plugins.\"io.containerd.transfer.v1.local\".unpack_config]]
-platform = \"linux/${host_arch}\"
-snapshotter = \"overlayfs\"
-differ = \"${overlay_differ}\""
-                case "${scenario}" in
-                    unpack-compatible|unpack-platform-unchecked|unpack-mixed-arch) ;;
-                    *) fallback=true ;;
-                esac
-                TEST_UNPACK_CONFIG="${extra}"
+            unsigned)
+                TEST_VERIFY=false
+                sed -i 's/verify_dmverity_signatures = true/verify_dmverity_signatures = false/' "${ACL_CONTAINERD_EROFS_CONFIG}"
+                ;;
+            other-handler)
+                TEST_RUNTIME=custom
+                extra=$'[plugins."io.containerd.cri.v1.runtime".containerd]\ndefault_runtime_name = "custom"'
+                ;;
+            runtime-snapshotter)
+                TEST_RUNTIME_SNAPSHOTTER=overlayfs
+                extra=$'[plugins."io.containerd.cri.v1.runtime".containerd.runtimes.runc]\nsnapshotter = "overlayfs"'
+                ;;
+            sandboxer)
+                TEST_SANDBOXER=custom
+                extra=$'[plugins."io.containerd.cri.v1.runtime".containerd.runtimes.runc]\nsandboxer = "custom"'
+                ;;
+            unpack-platform)
+                TEST_UNPACK_PLATFORM=linux
+                sed -i '/^\[\[plugins/,$s/linux(+erofs)/linux/' "${ACL_CONTAINERD_EROFS_CONFIG}"
+                ;;
+            unpack-differ)
+                TEST_UNPACK_DIFFER=walking
+                sed -i 's/differ = "erofs"/differ = "walking"/' "${ACL_CONTAINERD_EROFS_CONFIG}"
                 ;;
         esac
 
-        export TEST_LOCAL_PULL="${local_pull}"
         command cat > "${base}" <<EOF
 version = 2
 imports = ["relative.toml"]
 [plugins."io.containerd.cri.v1.images"]
-use_local_image_pull = ${local_pull}
+use_local_image_pull = ${TEST_LOCAL_PULL}
 ${extra}
 EOF
 
         cp "${base}" "${original}"
-        bash "${selector}" "${base}"
-
-        python3 - "${final}" "${base}" "${erofs}" "${fallback}" <<'PY'
+        if [[ "${expected}" == accept ]]; then
+            bash "${selector}" "${base}"
+            python3 - "${final}" "${base}" "${ACL_CONTAINERD_EROFS_CONFIG}" <<'PY'
 import sys, tomllib
-path, base, erofs, fallback = sys.argv[1:]
+path, base, erofs = sys.argv[1:]
 with open(path, "rb") as config:
     wrapper = tomllib.load(config)
-assert wrapper == {"version": 4, "imports": [base] if fallback == "true" else [base, erofs]}
+assert wrapper == {"version": 4, "imports": [base, erofs]}
 PY
-
+            if [[ -n "${CONTAINERD_BIN:-}" ]]; then
+                containerd --config "${final}" config dump |
+                    python3 -c 'import sys, tomllib; assert tomllib.loads(sys.stdin.read())["root"] == "/var/lib/containerd-provider"'
+            fi
+            cp "${final}" "${CASE_DIR}/selected.toml"
+        else
+            for mode in 0 1 unknown; do
+                printf '%s\n' "${mode}" > "${IPE_DIR}/enforce"
+                if bash "${selector}" "${base}" > "${CASE_DIR}/failure.log" 2>&1; then
+                    echo "Selector accepted incompatible ${scenario} with enforcement ${mode}" >&2
+                    return 1
+                fi
+                grep -Fq 'refusing profile fallback' "${CASE_DIR}/failure.log"
+                cmp "${final}" "${CASE_DIR}/selected.toml"
+            done
+        fi
         cmp "${base}" "${original}"
         [[ ! -e "${CASE_DIR}/run/acl-config.env" ]]
         [[ -z "$(find "${CASE_DIR}/run" -name '*.tmp.*' -print)" ]]
-
-        if [[ -n "${CONTAINERD_BIN:-}" ]]; then
-            containerd --config "${final}" config dump |
-                python3 -c 'import sys, tomllib; assert tomllib.loads(sys.stdin.read())["root"] == "/var/lib/containerd-provider"'
-        fi
     done
-
-    cp "${final}" "${CASE_DIR}/selected.toml"
-    printf '1\n' > "${IPE_DIR}/enforce"
-    if bash "${selector}" "${base}" > "${CASE_DIR}/failure.log" 2>&1; then
-        echo "Selector allowed unsigned fallback with enforcement enabled" >&2
-        return 1
-    fi
-    grep -Fq 'IPE enforcement is not in audit mode' "${CASE_DIR}/failure.log" ||
-        { echo "missing IPE enforcement rejection diagnostic" >&2; return 1; }
-
-    rm "${IPE_DIR}/enforce"
-    if bash "${selector}" "${base}" > "${CASE_DIR}/failure.log" 2>&1; then
-        echo "Selector allowed unsigned fallback without enforcement state" >&2
-        return 1
-    fi
-    grep -Fq 'IPE enforcement is not in audit mode' "${CASE_DIR}/failure.log" ||
-        { echo "missing IPE enforcement rejection diagnostic" >&2; return 1; }
-
-    cmp "${final}" "${CASE_DIR}/selected.toml"
-    [[ -z "$(find "${CASE_DIR}/run" -name '*.tmp.*' -print)" ]]
-    cmp "${base}" "${original}"
-    echo "containerd audit profile wrapper tests passed"
+    echo "containerd native profile wrapper tests passed"
 )
 
 test_hashed_cmdline_helper
