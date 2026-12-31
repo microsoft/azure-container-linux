@@ -67,8 +67,10 @@ packages:
   net-misc/cni: containernetworking-plugins
   # was: curl-libs
   net-misc/curl-libs: libcurl
-  # was: ntp
-  net-misc/ntp: chrony
+  # was: ntp, which 4.0 does not have and which the package policy
+  # (acl/package-decisions-base.toml) removes from the 3.0 image.  chrony
+  # comes with the oem-azure sysext (net-misc/chrony), as on 3.0.
+  net-misc/ntp: SKIP
   # was: wget
   net-misc/wget: wget2
   # was: gptfdisk
